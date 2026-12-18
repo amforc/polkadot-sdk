@@ -11,8 +11,8 @@ use crate::{
 		StableIdOf, VaultListIdOf, Vaults,
 	},
 	types::{
-		DebtBreakdown, DebtCollateral, LiquidationTouch, Vault, VaultListId, VaultRecord,
-		VaultStatus,
+		DebtBreakdown, DebtCollateral, LiquidationConfig, LiquidationTouch, Vault, VaultListId,
+		VaultRecord, VaultStatus,
 	},
 	utility_impls::{BranchContribution, OpenedVault, PendingTouch},
 };
@@ -556,6 +556,16 @@ impl<T: Config> VaultOp<T> {
 	/// Returns the current vault state.
 	pub(crate) const fn vault(&self) -> &Vault<BalanceOf<T>> {
 		&self.vault
+	}
+
+	/// Returns the branch's liquidation terms.
+	pub(crate) const fn liquidation_config(&self) -> &LiquidationConfig<BalanceOf<T>> {
+		&self.ctx.branch.config.liquidation
+	}
+
+	/// Returns the price already cached for this operation.
+	pub(crate) fn price(&self) -> Result<FixedU128, DispatchError> {
+		self.ctx.price()
 	}
 
 	/// Queries and caches the oracle price for this operation.

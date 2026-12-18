@@ -2,7 +2,7 @@
 
 use super::{Commit, VaultOp};
 use crate::{
-	liquidation::{final_recovery_keeper_reward, LiquidationSnapshot},
+	liquidation::final_recovery_keeper_reward,
 	pallet::{BalanceOf, Config, Error, Event, Pallet},
 	recovery,
 	types::{DebtCollateral, Vault, VaultStatus},
@@ -12,11 +12,8 @@ use linked_list_interface::{Outcome, Position as ListPosition, SortedListInterfa
 use stablecoin_primitives::RedemptionStepSnapshot;
 
 impl<T: Config> VaultOp<T> {
-	/// Returns validated liquidation inputs.
-	pub(crate) fn prepare_liquidation(
-		&self,
-	) -> Result<LiquidationSnapshot<BalanceOf<T>>, DispatchError> {
-		let price = self.ctx.price()?;
+	/// Checks whether the touched vault is eligible for ordinary liquidation.
+	pub(crate) fn ensure_liquidatable(&self) -> DispatchResult {
 		ensure!(!self.status.is_final_recovery(), Error::<T>::VaultInFinalRecovery);
 		let cr = self.ctx.collateralization_ratio(&self.vault.position())?;
 		ensure!(
@@ -24,11 +21,7 @@ impl<T: Config> VaultOp<T> {
 			Error::<T>::VaultNotLiquidatable
 		);
 		ensure!(!self.is_only_stake_bearer(), Error::<T>::LastVaultCannotBeLiquidated);
-		Ok(LiquidationSnapshot {
-			debt: self.vault.debt.total(),
-			price,
-			config: self.ctx.branch.config.liquidation,
-		})
+		Ok(())
 	}
 
 	/// Returns the current values needed for one redemption step.

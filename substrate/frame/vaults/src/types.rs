@@ -612,7 +612,7 @@ pub struct BranchState<AccountId, Balance> {
 	pub interest_epoch: Millis,
 	/// Dormant vault that must be redeemed before the rate list.
 	pub dormant_redemption_target: Option<AccountId>,
-	/// Time of the latest final-recovery entry in this branch.
+	/// Time of the latest paid final-recovery entry in this branch.
 	pub last_final_recovery_entry: Option<Millis>,
 	/// Frozen state, if the branch is frozen.
 	pub frozen: Option<FrozenState>,
@@ -895,7 +895,7 @@ pub enum BranchConfigUpdate<Balance> {
 	UpfrontFeePeriod(Millis),
 	/// Sets the rate-change cooldown.
 	RateAdjustmentCooldown(Millis),
-	/// Sets the minimum time between a final-recovery entry and the next paid entry.
+	/// Sets the minimum time between a paid final-recovery entry and the next paid entry.
 	FinalRecoveryRewardCooldown(Millis),
 	/// Sets the extra collateral seized for debt cancelled by an offset.
 	OffsetPenalty(Permill),

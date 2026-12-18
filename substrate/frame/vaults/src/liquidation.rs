@@ -22,7 +22,8 @@ use crate::{
 use core::cmp::Ordering;
 use frame::{
 	arithmetic::{
-		AtLeast32BitUnsigned, CheckedAdd, FixedPointOperand, FixedU128, Permill, Saturating, Zero,
+		ArithmeticError, AtLeast32BitUnsigned, CheckedAdd, FixedPointOperand, FixedU128, Permill,
+		Saturating, Zero,
 	},
 	prelude::*,
 	traits::{
@@ -45,13 +46,6 @@ type PoolQuoteOf<T> = <<T as Config>::StabilityPool as StabilityPoolInspect<
 	StableIdOf<T>,
 	BalanceOf<T>,
 >>::Quote;
-
-#[derive(Clone)]
-pub(crate) struct LiquidationSnapshot<Balance> {
-	pub(crate) debt: Balance,
-	pub(crate) price: FixedU128,
-	pub(crate) config: LiquidationConfig<Balance>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct LiquidationSplit<Balance> {
@@ -97,6 +91,11 @@ impl<Balance: FixedPointOperand + AtLeast32BitUnsigned> LiquidationPlan<Balance>
 		let collateral = allocate_collateral(self.seized, self.debt, config)?;
 		Some(Self { collateral, keeper_reward: Balance::zero(), ..self })
 	}
+
+	// The reward and the JIT share reach the keeper as one deposit.
+	fn keeper_total(&self) -> Result<Balance, ArithmeticError> {
+		self.keeper_reward.ensure_add(self.collateral.keeper_jit)
+	}
 }
 
 // A quoted plan with the account treatment its JIT stablecoin burn must use.
@@ -108,12 +107,10 @@ struct LiquidationQuote<Balance> {
 // The inputs every candidate quote of one liquidation shares; only the JIT terms vary. The pool is
 // read once for all of them, and `None` means it has no capacity.
 struct LiquidationQuoter<'a, T: Config> {
+	op: &'a VaultOp<T>,
 	keeper: &'a T::AccountId,
-	collateral_id: &'a CollateralIdOf<T>,
-	stable_id: &'a StableIdOf<T>,
+	price: FixedU128,
 	pool: Option<PoolQuoteOf<T>>,
-	snapshot: &'a LiquidationSnapshot<BalanceOf<T>>,
-	collateral_total: BalanceOf<T>,
 }
 
 impl<T: Config> Pallet<T> {
@@ -127,7 +124,7 @@ impl<T: Config> Pallet<T> {
 	) -> DispatchResult {
 		let (op, touch) =
 			VaultOp::<T>::load_for_liquidation(collateral_id.clone(), stable_id.clone(), &owner)?;
-		let snapshot = op.prepare_liquidation()?;
+		let quote = LiquidationQuoter::new(&op, &keeper)?.plan_liquidation(jit)?;
 		let branch = op.branch_snapshot();
 		// The touch left the vault's redistribution share in custody, so the owner holds that much
 		// less than the vault records.
@@ -155,7 +152,7 @@ impl<T: Config> Pallet<T> {
 			&stable_id,
 			branch,
 			jit,
-			snapshot,
+			quote,
 			collateral,
 			touch,
 		)?;
@@ -215,24 +212,12 @@ impl<T: Config> Pallet<T> {
 		stable_id: &StableIdOf<T>,
 		branch: BranchSnapshot,
 		jit: JitTerms<BalanceOf<T>>,
-		snapshot: LiquidationSnapshot<BalanceOf<T>>,
+		quote: LiquidationQuote<BalanceOf<T>>,
 		collateral: CollateralCreditOf<T>,
 		touch: LiquidationTouch<BalanceOf<T>>,
 	) -> Result<LiquidationOutcome<BalanceOf<T>>, DispatchError> {
-		debug_assert!(snapshot.config.offset_penalty <= snapshot.config.redistribution_penalty);
 		let retained = touch.redistribution.collateral;
-		let collateral_total =
-			collateral.peek().checked_add(&retained).ok_or(frame::arithmetic::ArithmeticError::Overflow)?;
-		debug_assert_eq!(collateral_total, op.vault().collateral);
-		let quoter = LiquidationQuoter::<T> {
-			keeper,
-			collateral_id,
-			stable_id,
-			pool: T::StabilityPool::quote(collateral_id, stable_id, branch),
-			snapshot: &snapshot,
-			collateral_total,
-		};
-		let LiquidationQuote { plan, jit_preservation } = quoter.plan_liquidation(jit)?;
+		let LiquidationQuote { plan, jit_preservation } = quote;
 
 		// Custody settles first, so the credit left over is exactly what the other legs and the
 		// owner share.
@@ -349,14 +334,9 @@ impl<T: Config> Pallet<T> {
 			OffsetLegs { active: plan.debt.active_pool, pending: plan.debt.pending_pool },
 			OffsetLegs { active: active_collateral, pending: pending_collateral },
 		)?;
-		let pool_debt = plan
-			.debt
-			.active_pool
-			.checked_add(&plan.debt.pending_pool)
-			.ok_or(frame::arithmetic::ArithmeticError::Overflow)?;
+		let pool_debt = plan.debt.active_pool.ensure_add(plan.debt.pending_pool)?;
 		// The pool must give up exactly the debt it cancels, or the supply would drift.
-		let given_up = burned.peek();
-		ensure!(given_up == pool_debt, DispatchError::Corruption);
+		ensure!(burned.peek() == pool_debt, DispatchError::Corruption);
 		// Dropping the credit burns it: the offset cancelled exactly this debt.
 		drop(burned);
 		Ok(())
@@ -377,11 +357,7 @@ impl<T: Config> Pallet<T> {
 		if plan.collateral.keeper_jit < jit.min_collateral_out {
 			return Ok(false);
 		}
-		let intake = plan
-			.keeper_reward
-			.checked_add(&plan.collateral.keeper_jit)
-			.ok_or(frame::arithmetic::ArithmeticError::Overflow)?;
-		Ok(Self::keeper_can_be_paid(collateral_id, keeper, intake))
+		Ok(Self::keeper_can_be_paid(collateral_id, keeper, plan.keeper_total()?))
 	}
 
 	// Whether the keeper's account could take a payout of already-existing collateral.
@@ -438,7 +414,15 @@ impl<T: Config> Pallet<T> {
 	}
 }
 
-impl<T: Config> LiquidationQuoter<'_, T> {
+impl<'a, T: Config> LiquidationQuoter<'a, T> {
+	fn new(op: &'a VaultOp<T>, keeper: &'a T::AccountId) -> Result<Self, DispatchError> {
+		op.ensure_liquidatable()?;
+		let price = op.price()?;
+		let pool =
+			T::StabilityPool::quote(op.collateral_id(), op.stable_id(), op.branch_snapshot());
+		Ok(Self { op, keeper, price, pool })
+	}
+
 	// Builds the waterfall plan and prunes the keeper legs that cannot execute, retrying once
 	// without JIT. Pool custody is a branch-registration invariant, so no pool leg needs
 	// liquidation-time pruning.
@@ -447,7 +431,10 @@ impl<T: Config> LiquidationQuoter<'_, T> {
 		jit: JitTerms<BalanceOf<T>>,
 	) -> Result<LiquidationQuote<BalanceOf<T>>, DispatchError> {
 		let quote = self.quote_payable(jit)?;
-		if Pallet::<T>::jit_leg_executes(self.collateral_id, self.keeper, &quote.plan, jit)? {
+		if Pallet::<T>::jit_leg_executes(self.op.collateral_id(), self.keeper, &quote.plan, jit)? {
+			if !quote.plan.debt.keeper_jit.is_zero() {
+				debug_assert!(quote.plan.collateral.keeper_jit >= jit.min_collateral_out);
+			}
 			return Ok(quote);
 		}
 		let retried = self.quote_payable(JitTerms { max_stable: Zero::zero(), ..jit })?;
@@ -464,14 +451,15 @@ impl<T: Config> LiquidationQuoter<'_, T> {
 		&self,
 		jit: JitTerms<BalanceOf<T>>,
 	) -> Result<LiquidationQuote<BalanceOf<T>>, DispatchError> {
-		let config = &self.snapshot.config;
 		let (debt, jit_preservation) = self.size_debt(jit)?;
-		let plan = plan(self.collateral_total, debt, self.snapshot.price, config)
-			.ok_or(frame::arithmetic::ArithmeticError::Overflow)?;
-		if Pallet::<T>::keeper_can_be_paid(self.collateral_id, self.keeper, plan.keeper_reward) {
+		let config = self.op.liquidation_config();
+		let plan = plan(self.op.vault().collateral, debt, self.price, config)
+			.ok_or(ArithmeticError::Overflow)?;
+		if Pallet::<T>::keeper_can_be_paid(self.op.collateral_id(), self.keeper, plan.keeper_reward)
+		{
 			return Ok(LiquidationQuote { plan, jit_preservation });
 		}
-		let plan = plan.without_keeper_reward(config).ok_or(frame::arithmetic::ArithmeticError::Overflow)?;
+		let plan = plan.without_keeper_reward(config).ok_or(ArithmeticError::Overflow)?;
 		debug_assert!(plan.keeper_reward.is_zero());
 		Ok(LiquidationQuote { plan, jit_preservation })
 	}
@@ -485,14 +473,19 @@ impl<T: Config> LiquidationQuoter<'_, T> {
 		&self,
 		jit: JitTerms<BalanceOf<T>>,
 	) -> Result<(LiquidationSplit<BalanceOf<T>>, Preservation), DispatchError> {
-		let Self { keeper, stable_id, snapshot, .. } = *self;
+		let debt = self.op.vault().debt.total();
 		let pool = self.pool.as_ref();
-		let active_pool = pool
-			.map_or_else(Zero::zero, |pool| T::StabilityPool::quote_active(pool, snapshot.debt));
-		ensure!(active_pool <= snapshot.debt, Error::<T>::InvalidLiquidationPlan);
-		let mut remaining = snapshot.debt.saturating_sub(active_pool);
-		let (keeper_jit, preservation) =
-			Pallet::<T>::size_jit(keeper, stable_id, &snapshot.config, jit, remaining)?;
+		let active_pool =
+			pool.map_or_else(Zero::zero, |pool| T::StabilityPool::quote_active(pool, debt));
+		ensure!(active_pool <= debt, Error::<T>::InvalidLiquidationPlan);
+		let mut remaining = debt.saturating_sub(active_pool);
+		let (keeper_jit, preservation) = Pallet::<T>::size_jit(
+			self.keeper,
+			self.op.stable_id(),
+			self.op.liquidation_config(),
+			jit,
+			remaining,
+		)?;
 		remaining.saturating_reduce(keeper_jit);
 		let pending_pool = match pool {
 			Some(pool) if !remaining.is_zero() => {
