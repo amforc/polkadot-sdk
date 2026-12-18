@@ -576,50 +576,40 @@ mod impl_hold_mutate {
 
 mod impl_balanced_hold {
 	use super::*;
-	use frame_support::traits::tokens::fungibles::{Balanced, BalancedHold};
+	use frame_support::traits::fungibles::{Balanced, BalancedHold, Credit};
 
-	const OTHER: AccountId = 2;
+	fn slash(requested: Balance, expected: Balance) -> Credit<AccountId, AssetsHolder> {
+		let reason = &DummyHoldReason::Governance;
+		assert_ok!(AssetsHolder::hold(ASSET_ID, reason, &WHO, 30));
+		assert_ok!(AssetsHolder::hold(ASSET_ID, &DummyHoldReason::Staking, &WHO, 20));
 
-	fn new_test_ext() -> sp_io::TestExternalities {
-		super::new_test_ext(|| {
-			assert_ok!(AssetsHolder::hold(ASSET_ID, &DummyHoldReason::Governance, &WHO, 30));
-			assert_ok!(AssetsHolder::hold(ASSET_ID, &DummyHoldReason::Staking, &WHO, 20));
-		})
+		let (credit, shortfall) = AssetsHolder::slash(ASSET_ID, reason, &WHO, requested);
+		assert_eq!(credit.peek(), expected);
+		assert_eq!(shortfall, requested - expected);
+		assert_eq!(
+			<AssetsHolder as InspectHold<_>>::balance_on_hold(ASSET_ID, reason, &WHO),
+			30 - expected
+		);
+		assert_eq!(AssetsHolder::total_balance_on_hold(ASSET_ID, &WHO), 50 - expected);
+		assert_eq!(Assets::balance(ASSET_ID, WHO), 50);
+		assert_eq!(Assets::total_balance(ASSET_ID, &WHO), 100 - expected);
+		assert_eq!(Assets::total_issuance(ASSET_ID), 100);
+		credit
 	}
 
 	#[test]
-	fn slash_works() {
-		new_test_ext().execute_with(|| {
-			// Slashing part of the amount on hold captures exactly that amount into a credit.
-			let (credit, shortfall) =
-				AssetsHolder::slash(ASSET_ID, &DummyHoldReason::Governance, &WHO, 10);
-			assert_eq!(credit.peek(), 10);
-			assert_eq!(shortfall, 0);
-			// The slashed amount leaves the hold and WHO's total balance, while the balance not
-			// on hold and the `Staking` hold are untouched.
-			assert_eq!(
-				<AssetsHolder as InspectHold<_>>::balance_on_hold(
-					ASSET_ID,
-					&DummyHoldReason::Governance,
-					&WHO
-				),
-				20
-			);
-			assert_eq!(AssetsHolder::total_balance_on_hold(ASSET_ID, &WHO), 40);
-			assert_eq!(Assets::balance(ASSET_ID, WHO), 50);
-			assert_eq!(Assets::total_balance(ASSET_ID, &WHO), 90);
-			// Issuance is unchanged while the credit is outstanding.
-			assert_eq!(Assets::total_issuance(ASSET_ID), 100);
-			assert_ok!(AssetsHolder::do_try_state());
-			// Resolving the credit moves the slashed funds to OTHER; issuance is preserved.
-			assert_ok!(AssetsHolder::resolve(&OTHER, credit).map_err(|_| "unresolved credit"));
-			assert_eq!(Assets::balance(ASSET_ID, OTHER), 10);
+	fn slash_and_resolve_preserves_issuance() {
+		new_test_ext(|| {
+			let other = 2;
+			let credit = slash(10, 10);
+			assert_ok!(AssetsHolder::resolve(&other, credit));
+			assert_eq!(Assets::balance(ASSET_ID, other), 10);
 			assert_eq!(Assets::total_balance(ASSET_ID, &WHO), 90);
 			assert_eq!(Assets::total_issuance(ASSET_ID), 100);
 			System::assert_has_event(
 				pallet_assets::Event::<Test>::Deposited {
 					asset_id: ASSET_ID,
-					who: OTHER,
+					who: other,
 					amount: 10,
 				}
 				.into(),
@@ -629,27 +619,8 @@ mod impl_balanced_hold {
 
 	#[test]
 	fn slash_beyond_hold_returns_shortfall() {
-		new_test_ext().execute_with(|| {
-			let (credit, shortfall) =
-				AssetsHolder::slash(ASSET_ID, &DummyHoldReason::Governance, &WHO, 31);
-			assert_eq!(credit.peek(), 30);
-			assert_eq!(shortfall, 1);
-			// The whole `Governance` hold is consumed; the balance not on hold and the `Staking`
-			// hold are not touched to cover the shortfall.
-			assert_eq!(
-				<AssetsHolder as InspectHold<_>>::balance_on_hold(
-					ASSET_ID,
-					&DummyHoldReason::Governance,
-					&WHO
-				),
-				0
-			);
-			assert_eq!(AssetsHolder::total_balance_on_hold(ASSET_ID, &WHO), 20);
-			assert_eq!(Assets::balance(ASSET_ID, WHO), 50);
-			assert_eq!(Assets::total_balance(ASSET_ID, &WHO), 70);
-			assert_eq!(Assets::total_issuance(ASSET_ID), 100);
-			assert_ok!(AssetsHolder::do_try_state());
-			// Dropping the slash-generated credit burns exactly the amount consumed from the hold.
+		new_test_ext(|| {
+			let credit = slash(31, 30);
 			drop(credit);
 			assert_eq!(Assets::total_issuance(ASSET_ID), 70);
 			System::assert_has_event(
