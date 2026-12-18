@@ -208,9 +208,17 @@ impl<T: Config<I>, I: 'static> Balanced<T::AccountId> for Pallet<T, I> {
 	}
 }
 
-impl<T: Config<I>, I: 'static, AssetId>
-	DoneSlash<AssetId, T::RuntimeHoldReason, T::AccountId, T::Balance> for Pallet<T, I>
+impl<T: Config<I>, I: 'static> DoneSlash<T::AssetId, T::RuntimeHoldReason, T::AccountId, T::Balance>
+	for Pallet<T, I>
 {
+	fn done_slash(
+		asset_id: T::AssetId,
+		_reason: &T::RuntimeHoldReason,
+		who: &T::AccountId,
+		amount: T::Balance,
+	) {
+		<T as pallet_assets::Config<I>>::CallbackHandle::withdrawn(&asset_id, who, amount);
+	}
 }
 
 // Provides `slash` for funds on hold, using the default implementation, which is backed by
