@@ -31,7 +31,7 @@ use frame::{
 			Balanced as FungiblesBalanced, BalancedHold as FungiblesBalancedHold,
 			Inspect as FungiblesInspect, MutateHold as FungiblesMutateHold,
 		},
-		tokens::{DepositConsequence, Fortitude, Precision, Preservation, Provenance},
+		tokens::{DepositConsequence, Fortitude, Precision, Preservation, Provenance, Restriction},
 		DefensiveOption,
 	},
 };
@@ -125,37 +125,7 @@ impl<T: Config> Pallet<T> {
 		let (op, touch) =
 			VaultOp::<T>::load_for_liquidation(collateral_id.clone(), stable_id.clone(), &owner)?;
 		let quote = LiquidationQuoter::new(&op, &keeper)?.plan_liquidation(jit)?;
-		let branch = op.branch_snapshot();
-		// The touch left the vault's redistribution share in custody, so the owner holds that much
-		// less than the vault records.
-		let held = op
-			.vault()
-			.collateral
-			.checked_sub(&touch.redistribution.collateral)
-			.defensive_ok_or(DispatchError::Corruption)?;
-
-		let (collateral, shortfall) = T::CollateralAssets::slash(
-			collateral_id.clone(),
-			&HoldReason::VaultCollateral.into(),
-			&owner,
-			held,
-		);
-		if !shortfall.is_zero() {
-			defensive!("vault collateral hold fell short of the recorded amount");
-			return Err(DispatchError::Corruption);
-		}
-
-		let outcome = Self::settle_liquidation(
-			op,
-			&keeper,
-			&collateral_id,
-			&stable_id,
-			branch,
-			jit,
-			quote,
-			collateral,
-			touch,
-		)?;
+		let outcome = Self::settle_liquidation(op, &keeper, quote, touch)?;
 
 		Self::deposit_event(Event::VaultLiquidated {
 			collateral_id,
@@ -167,100 +137,123 @@ impl<T: Config> Pallet<T> {
 		Ok(())
 	}
 
-	/// Leaves the redistribution account holding exactly `leg` on the liquidated vault's behalf.
-	///
-	/// `retained` is what it already holds for the vault. A larger leg takes the difference from
-	/// `credit` and holds it; a smaller one slashes the excess back into `credit`. Either way one
-	/// custody operation replaces the round trip through the owner's account. The credit that
-	/// comes back funds the other legs.
+	/// Leaves the redistribution leg in custody and seizes the rest for settlement.
+	/// Only the difference between the pending share and the leg moves into or out of custody.
 	fn reconcile_redistribution_custody(
-		collateral_id: &CollateralIdOf<T>,
-		stable_id: &StableIdOf<T>,
-		mut credit: CollateralCreditOf<T>,
-		retained: BalanceOf<T>,
+		op: &VaultOp<T>,
+		pending: BalanceOf<T>,
 		leg: BalanceOf<T>,
 	) -> Result<CollateralCreditOf<T>, DispatchError> {
-		let custody = Self::redistribution_account(collateral_id, stable_id);
+		let held = op
+			.vault()
+			.collateral
+			.checked_sub(&pending)
+			.defensive_ok_or(DispatchError::Corruption)?;
+		let collateral_id = op.collateral_id();
+		let custody = Self::redistribution_account(collateral_id, op.stable_id());
 		let reason = HoldReason::VaultCollateral.into();
-		match leg.cmp(&retained) {
-			Ordering::Equal => {},
+		match leg.cmp(&pending) {
+			Ordering::Equal => Self::seize_held_collateral(op, held),
 			Ordering::Greater => {
-				let top_up = leg.saturating_sub(retained);
-				ensure!(top_up <= credit.peek(), Error::<T>::InvalidLiquidationPlan);
-				Self::resolve_collateral(&custody, credit.extract(top_up))?;
-				T::CollateralAssets::hold(collateral_id.clone(), &reason, &custody, top_up)?;
+				let top_up = leg.saturating_sub(pending);
+				let rest = held.checked_sub(&top_up).ok_or(Error::<T>::InvalidLiquidationPlan)?;
+				// A seizure has the power of a slash, so the owner's freezes cannot stop it.
+				T::CollateralAssets::transfer_on_hold(
+					collateral_id.clone(),
+					&reason,
+					op.owner(),
+					&custody,
+					top_up,
+					Precision::Exact,
+					Restriction::OnHold,
+					Fortitude::Force,
+				)?;
+				Self::seize_held_collateral(op, rest)
 			},
 			Ordering::Less => {
-				let excess = retained.saturating_sub(leg);
+				let excess = pending.saturating_sub(leg);
 				let (released, shortfall) =
 					T::CollateralAssets::slash(collateral_id.clone(), &reason, &custody, excess);
 				if !shortfall.is_zero() {
-					defensive!("redistribution custody fell short of the retained share");
+					defensive!("redistribution custody fell short of the pending share");
 					return Err(DispatchError::Corruption);
 				}
 				// Both credits are the branch's collateral, so the merge cannot fail.
-				credit.subsume(released).map_err(|_| DispatchError::Corruption)?;
+				Self::seize_held_collateral(op, held)?
+					.merge(released)
+					.map_err(|_| DispatchError::Corruption.into())
 			},
 		}
-		Ok(credit)
+	}
+
+	fn seize_held_collateral(
+		op: &VaultOp<T>,
+		amount: BalanceOf<T>,
+	) -> Result<CollateralCreditOf<T>, DispatchError> {
+		// A zero slash would still read the hold and run its hooks.
+		if amount.is_zero() {
+			return Ok(CollateralCreditOf::<T>::zero(op.collateral_id().clone()));
+		}
+		let (collateral, shortfall) = T::CollateralAssets::slash(
+			op.collateral_id().clone(),
+			&HoldReason::VaultCollateral.into(),
+			op.owner(),
+			amount,
+		);
+		if !shortfall.is_zero() {
+			defensive!("vault collateral hold fell short of the recorded amount");
+			return Err(DispatchError::Corruption);
+		}
+		Ok(collateral)
 	}
 
 	fn settle_liquidation(
 		op: VaultOp<T>,
 		keeper: &T::AccountId,
-		collateral_id: &CollateralIdOf<T>,
-		stable_id: &StableIdOf<T>,
-		branch: BranchSnapshot,
-		jit: JitTerms<BalanceOf<T>>,
 		quote: LiquidationQuote<BalanceOf<T>>,
-		collateral: CollateralCreditOf<T>,
 		touch: LiquidationTouch<BalanceOf<T>>,
 	) -> Result<LiquidationOutcome<BalanceOf<T>>, DispatchError> {
-		let retained = touch.redistribution.collateral;
 		let LiquidationQuote { plan, jit_preservation } = quote;
-
-		// Custody settles first, so the credit left over is exactly what the other legs and the
-		// owner share.
-		let collateral = Self::reconcile_redistribution_custody(
-			collateral_id,
-			stable_id,
-			collateral,
-			retained,
-			plan.collateral.redistribution,
-		)?;
+		let leg = |debt, collateral| DebtCollateral { debt, collateral };
+		let redistribution = leg(plan.debt.redistribution, plan.collateral.redistribution);
 		let seized_out = plan
 			.seized
-			.checked_sub(&plan.collateral.redistribution)
+			.checked_sub(&redistribution.collateral)
 			.ok_or(Error::<T>::InvalidLiquidationPlan)?;
-		let (seized, owner_surplus) = collateral.split(seized_out);
-		debug_assert_eq!(owner_surplus.peek(), plan.owner_surplus);
-		let (keeper_collateral, mut resolution) = seized.split(plan.keeper_reward);
+		let collateral = Self::reconcile_redistribution_custody(
+			&op,
+			touch.redistribution.collateral,
+			redistribution.collateral,
+		)?;
+		let (seized, remainder) = collateral.split(seized_out);
+		let (keeper_collateral, pool_collateral) = seized.split(plan.keeper_total()?);
 		Self::settle_keeper_legs(
 			keeper,
-			stable_id,
+			op.stable_id(),
 			&plan,
-			jit,
 			jit_preservation,
 			keeper_collateral,
-			&mut resolution,
 		)?;
-		Self::settle_pool_legs(collateral_id, stable_id, branch, &plan, &mut resolution)?;
+		Self::settle_pool_legs(
+			op.collateral_id(),
+			op.stable_id(),
+			op.branch_snapshot(),
+			&plan,
+			pool_collateral,
+		)?;
 
-		// Every leg but the owner's surplus has left the seized credit.
-		resolution.drop_zero().map_err(|_| DispatchError::Corruption)?;
-		let leg = |debt, collateral| DebtCollateral { debt, collateral };
 		let outcome = LiquidationOutcome {
 			active_pool: leg(plan.debt.active_pool, plan.collateral.active_pool),
 			keeper_jit: leg(plan.debt.keeper_jit, plan.collateral.keeper_jit),
 			pending_pool: leg(plan.debt.pending_pool, plan.collateral.pending_pool),
-			redistribution: leg(plan.debt.redistribution, plan.collateral.redistribution),
+			redistribution,
 			keeper_reward: plan.keeper_reward,
-			owner_surplus: owner_surplus.peek(),
+			owner_surplus: plan.owner_surplus,
 			touch,
 		};
-		// The redistribution leg is already in custody, so only the owner's surplus remains to pay.
-		Self::resolve_collateral(op.owner(), owner_surplus)?;
-		op.finish_liquidation(outcome.redistribution)?;
+		ensure!(remainder.peek() == outcome.owner_surplus, DispatchError::Corruption);
+		Self::resolve_collateral(op.owner(), remainder)?;
+		op.finish_liquidation(redistribution)?;
 		Ok(outcome)
 	}
 
@@ -271,16 +264,13 @@ impl<T: Config> Pallet<T> {
 		keeper: &T::AccountId,
 		stable_id: &StableIdOf<T>,
 		plan: &LiquidationPlan<BalanceOf<T>>,
-		jit: JitTerms<BalanceOf<T>>,
 		jit_preservation: Preservation,
-		mut keeper_collateral: CollateralCreditOf<T>,
-		resolution: &mut CollateralCreditOf<T>,
+		keeper_collateral: CollateralCreditOf<T>,
 	) -> DispatchResult {
-		debug_assert_eq!(keeper_collateral.peek(), plan.keeper_reward);
+		debug_assert_eq!(Ok(keeper_collateral.peek()), plan.keeper_total());
 		if plan.debt.keeper_jit.is_zero() {
 			debug_assert!(plan.collateral.keeper_jit.is_zero());
 		} else {
-			debug_assert!(plan.collateral.keeper_jit >= jit.min_collateral_out);
 			let credit = T::StableAssets::withdraw(
 				stable_id.clone(),
 				keeper,
@@ -296,31 +286,30 @@ impl<T: Config> Pallet<T> {
 			// Dropping the credit burns it: the JIT leg cancelled exactly this debt.
 			drop(credit);
 		}
-		// Both halves came from the seized credit, so the merge cannot fail; refuse the
-		// settlement and let the dispatch roll back.
-		keeper_collateral
-			.subsume(resolution.extract(plan.collateral.keeper_jit))
-			.map_err(|_| DispatchError::Corruption)?;
 		Self::resolve_collateral(keeper, keeper_collateral)
 	}
 
 	// Hands both pool legs to the Stability Pool in one exact call, which keeps them atomic, and
 	// burns the stablecoin the pool gave up. A plan without pool debt carries no pool collateral
-	// and makes no call.
+	// and makes no call. `collateral` is what the keeper's legs left of the seizure, so it must
+	// match the plan exactly.
 	fn settle_pool_legs(
 		collateral_id: &CollateralIdOf<T>,
 		stable_id: &StableIdOf<T>,
 		branch: BranchSnapshot,
 		plan: &LiquidationPlan<BalanceOf<T>>,
-		resolution: &mut CollateralCreditOf<T>,
+		collateral: CollateralCreditOf<T>,
 	) -> DispatchResult {
 		if plan.debt.active_pool.is_zero() && plan.debt.pending_pool.is_zero() {
 			debug_assert!(plan.collateral.active_pool.is_zero());
 			debug_assert!(plan.collateral.pending_pool.is_zero());
-			return Ok(());
+			return collateral.drop_zero().map_err(|_| DispatchError::Corruption);
 		}
-		let active_collateral = resolution.extract(plan.collateral.active_pool);
-		let pending_collateral = resolution.extract(plan.collateral.pending_pool);
+		let active = plan.collateral.active_pool;
+		let pending = plan.collateral.pending_pool;
+		// The total is exact, so the split cannot truncate the active leg.
+		ensure!(collateral.peek() == active.ensure_add(pending)?, DispatchError::Corruption);
+		let (active_collateral, pending_collateral) = collateral.split(active);
 		if plan.debt.active_pool.is_zero() {
 			debug_assert!(active_collateral.peek().is_zero());
 		}
