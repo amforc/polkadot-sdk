@@ -69,20 +69,32 @@ pub fn interest_units_ceil<Balance: FixedPointOperand + CheckedAdd + One>(
 	}
 }
 
+/// Interest added to a vault and the excess carried into its next touch.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InterestCharge<Balance> {
+	/// Whole debt units charged this time.
+	pub(crate) interest: Balance,
+	/// Fraction already paid, expressed over `INTEREST_DENOMINATOR`.
+	pub(crate) prepaid: u128,
+}
+
 /// Charges accrued vault interest rounded up, against the sub-unit excess charged before.
 ///
 /// `accrued` is a numerator over [`INTEREST_DENOMINATOR`] and `prepaid` the excess the vault
 /// already paid, below one unit. Returns the whole units to add and the new excess. A touch that
 /// accrues less than the excess charges nothing, so repeated touches cannot add units: the
 /// recorded debt stays within one unit above the exact debt.
-pub fn charge_interest<Balance: FixedPointOperand>(
+pub(crate) fn charge_interest<Balance: FixedPointOperand>(
 	accrued: U256,
 	prepaid: u128,
-) -> Option<(Balance, u128)> {
+) -> Option<InterestCharge<Balance>> {
 	debug_assert!(prepaid < INTEREST_DENOMINATOR);
 	let prepaid = U256::from(prepaid);
 	if accrued <= prepaid {
-		return Some((Balance::zero(), (prepaid - accrued).low_u128()));
+		return Some(InterestCharge {
+			interest: Balance::zero(),
+			prepaid: (prepaid - accrued).low_u128(),
+		});
 	}
 	let (whole, excess) = (accrued - prepaid).div_mod(U256::from(INTEREST_DENOMINATOR));
 	let (whole, prepaid) = if excess.is_zero() {
@@ -91,7 +103,7 @@ pub fn charge_interest<Balance: FixedPointOperand>(
 		(whole.checked_add(U256::one())?, INTEREST_DENOMINATOR - excess.low_u128())
 	};
 	let whole = Balance::try_from(u128::try_from(whole).ok()?).ok()?;
-	Some((whole, prepaid))
+	Some(InterestCharge { interest: whole, prepaid })
 }
 
 /// Direction [`scale_wide`] rounds a truncated fraction.
@@ -172,18 +184,22 @@ mod tests {
 		let unit = INTEREST_DENOMINATOR;
 
 		// A third of a unit rounds up to one and prepays two thirds.
-		let (charged, prepaid) = charge_interest::<u128>(U256::from(unit / 3), 0).unwrap();
-		assert_eq!(charged, 1);
-		assert_eq!(prepaid, unit - unit / 3);
+		let first =
+			charge_interest::<u128>(U256::from(unit / 3), 0).expect("one unit fits in u128");
+		assert_eq!(first.interest, 1);
+		assert_eq!(first.prepaid, unit - unit / 3);
 
 		// Touching again inside the prepaid excess charges nothing.
-		let (charged, prepaid_after) =
-			charge_interest::<u128>(U256::from(unit / 3), prepaid).unwrap();
-		assert_eq!(charged, 0);
-		assert_eq!(prepaid_after, prepaid - unit / 3);
+		let second = charge_interest::<u128>(U256::from(unit / 3), first.prepaid)
+			.expect("the prepaid fraction covers this charge");
+		assert_eq!(second.interest, 0);
+		assert_eq!(second.prepaid, first.prepaid - unit / 3);
 
 		// An exact multiple leaves no excess.
-		assert_eq!(charge_interest::<u128>(U256::from(unit * 5), 0), Some((5, 0)));
+		assert_eq!(
+			charge_interest::<u128>(U256::from(unit * 5), 0),
+			Some(InterestCharge { interest: 5, prepaid: 0 })
+		);
 		assert_eq!(charge_interest::<u64>(U256::from(u128::MAX) * U256::from(unit), 0), None);
 
 		// Seventy touches of a seventh each charge ceil(sum), not the sum of the ceilings.
@@ -192,9 +208,10 @@ mod tests {
 		let mut prepaid = 0;
 
 		for _ in 0..70 {
-			let (charged, next) = charge_interest::<u128>(U256::from(step), prepaid).unwrap();
-			total += charged;
-			prepaid = next;
+			let charge = charge_interest::<u128>(U256::from(step), prepaid)
+				.expect("each step charges at most one unit");
+			total += charge.interest;
+			prepaid = charge.prepaid;
 		}
 
 		let exact = U256::from(step) * U256::from(70u32);

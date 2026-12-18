@@ -11,7 +11,7 @@ use crate::{
 		StableCreditOf, StableIdOf, VaultListIdOf, Vaults,
 	},
 	types::{DebtBreakdown, DebtCollateral, Vault, VaultListId, VaultRecord, VaultStatus},
-	utility_impls::{BranchContribution, Issuance},
+	utility_impls::{BranchContribution, Issuance, OpenedVault},
 };
 use frame::{
 	arithmetic::ArithmeticError,
@@ -269,7 +269,7 @@ impl<T: Config> Context<T> {
 			Error::<T>::InsufficientCollateral
 		);
 		self.ensure_borrow_limits(initial_debt, initial_debt, annual_rate)?;
-		let (vault, upfront_fee) = Pallet::<T>::build_opened_vault(
+		let OpenedVault { vault, upfront_fee } = Pallet::<T>::build_opened_vault(
 			&mut self.branch.state,
 			&self.branch.config,
 			initial_collateral,
@@ -364,42 +364,32 @@ impl<T: Config> Context<T> {
 		let VaultRecord { mut vault, deposit } =
 			Pallet::<T>::record_of(&self.collateral_id, &self.stable_id, owner)?;
 		let status = Pallet::<T>::vault_status_of(&self.collateral_id, &self.stable_id, owner);
-		let (pending, interest_to_mint) =
+		let applied =
 			Pallet::<T>::apply_vault_touch(&mut self.branch.state, &mut vault, status, self.now)?;
-		self.pending_interest_mint.ensure_add_assign(interest_to_mint)?;
+		self.pending_interest_mint.ensure_add_assign(applied.interest_to_mint)?;
+		let pending = applied.pending;
 		// Rounding the vault's interest up can add a unit the aggregate did not project. That unit
 		// is the protocol's, so the baseline takes it and the operation answers only for its own
 		// change.
 		self.tcr_baseline.debt = Pallet::<T>::accrued_branch_debt(&self.branch.state, self.now);
-		if !pending.redistribution.collateral.is_zero() {
-			T::CollateralAssets::transfer_on_hold(
-				self.collateral_id.clone(),
-				&HoldReason::VaultCollateral.into(),
-				&Pallet::<T>::redistribution_account(&self.collateral_id, &self.stable_id),
-				owner,
-				pending.redistribution.collateral,
-				Precision::Exact,
-				Restriction::OnHold,
-				Fortitude::Polite,
-			)?;
-		}
-
-		if !pending.interest.is_zero() {
-			Pallet::<T>::deposit_event(Event::InterestAccrued {
-				collateral_id: self.collateral_id.clone(),
-				stable_id: self.stable_id.clone(),
-				owner: owner.clone(),
-				amount: pending.interest,
-			});
-		}
-		Ok(VaultOp {
+		let op = VaultOp {
 			ctx: self,
 			owner: owner.clone(),
 			vault,
 			deposit,
 			status,
 			hint_repair_steps: 0,
-		})
+		};
+		op.claim_pending_collateral(pending.redistribution.collateral)?;
+		if !pending.interest.is_zero() {
+			Pallet::<T>::deposit_event(Event::InterestAccrued {
+				collateral_id: op.ctx.collateral_id.clone(),
+				stable_id: op.ctx.stable_id.clone(),
+				owner: owner.clone(),
+				amount: pending.interest,
+			});
+		}
+		Ok(op)
 	}
 
 	/// Attaches a new vault without touching an existing row.
@@ -424,6 +414,23 @@ impl<T: Config> Context<T> {
 }
 
 impl<T: Config> VaultOp<T> {
+	/// Moves the touched share directly between holds without spending the owner's free funds.
+	pub(crate) fn claim_pending_collateral(&self, amount: BalanceOf<T>) -> DispatchResult {
+		if !amount.is_zero() {
+			T::CollateralAssets::transfer_on_hold(
+				self.ctx.collateral_id.clone(),
+				&HoldReason::VaultCollateral.into(),
+				&Pallet::<T>::redistribution_account(&self.ctx.collateral_id, &self.ctx.stable_id),
+				&self.owner,
+				amount,
+				Precision::Exact,
+				Restriction::OnHold,
+				Fortitude::Polite,
+			)?;
+		}
+		Ok(())
+	}
+
 	/// Loads an existing vault in any branch mode and applies its pending changes.
 	///
 	/// A frozen branch stops interest time, so the touch realizes nothing new. Only operations

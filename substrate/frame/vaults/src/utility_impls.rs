@@ -39,6 +39,36 @@ pub(crate) struct PendingTouch<Balance> {
 	pub interest_prepaid: u128,
 }
 
+impl<Balance: Zero> PendingTouch<Balance> {
+	fn interest_only(charge: math::InterestCharge<Balance>) -> Self {
+		Self {
+			redistribution: DebtCollateral { debt: Balance::zero(), collateral: Balance::zero() },
+			accrual_rate: U256::zero(),
+			interest: charge.interest,
+			interest_prepaid: charge.prepaid,
+		}
+	}
+}
+
+/// A touch can attribute previously minted interest as well as require new issuance.
+pub(crate) struct AppliedTouch<Balance> {
+	pub(crate) pending: PendingTouch<Balance>,
+	pub(crate) interest_to_mint: Balance,
+}
+
+/// A new vault and the fee to announce after the opening event.
+pub(crate) struct OpenedVault<Balance> {
+	pub(crate) vault: Vault<Balance>,
+	pub(crate) upfront_fee: Balance,
+}
+
+/// Read-only branch projection. All vault projections must use the same timestamp.
+pub(crate) struct AccruedBranch<AccountId, Balance> {
+	config: BranchConfig<Balance>,
+	pub(crate) state: BranchState<AccountId, Balance>,
+	now: Millis,
+}
+
 /// One fully touched vault and its isolated branch draft, accrued to `now`.
 pub(crate) struct TouchedVaultDraft<AccountId, Balance> {
 	pub(crate) config: BranchConfig<Balance>,
@@ -127,7 +157,7 @@ impl<T: Config> Pallet<T> {
 		vault: &mut Vault<BalanceOf<T>>,
 		status: VaultStatus,
 		now: Millis,
-	) -> Result<(PendingTouch<BalanceOf<T>>, BalanceOf<T>), DispatchError> {
+	) -> Result<AppliedTouch<BalanceOf<T>>, DispatchError> {
 		debug_assert_eq!(state.debt.last_interest_time, state.interest_time(now));
 		let pending = Self::pending_touch_for(vault, state, now)?;
 		let interest_to_mint = state
@@ -157,7 +187,7 @@ impl<T: Config> Pallet<T> {
 		};
 
 		state.replace_vault(Some(&accounted_before), Some(vault))?;
-		Ok((pending, interest_to_mint))
+		Ok(AppliedTouch { pending, interest_to_mint })
 	}
 
 	/// Read the whole branch record, returning `BranchNotFound` when missing.
@@ -764,6 +794,23 @@ impl<T: Config> Pallet<T> {
 		Ok(())
 	}
 
+	/// The last recipient also takes any remainder left by per-stake rounding.
+	fn has_pending_redistribution(
+		vault: &Vault<BalanceOf<T>>,
+		state: &BranchState<T::AccountId, BalanceOf<T>>,
+	) -> bool {
+		if vault.redistribution_stake.is_zero() {
+			return false;
+		}
+		if state.redistribution != vault.redistribution_checkpoint {
+			return true;
+		}
+		state.stakes.total == vault.redistribution_stake &&
+			(!state.debt.pending_redistribution_principal.is_zero() ||
+				!state.pending_redistribution_collateral.is_zero() ||
+				!state.debt.pending_redistribution_accrual_rate.is_zero())
+	}
+
 	/// Project a vault touch without mutating storage.
 	pub(crate) fn pending_touch_for(
 		vault: &Vault<BalanceOf<T>>,
@@ -772,36 +819,27 @@ impl<T: Config> Pallet<T> {
 	) -> Result<PendingTouch<BalanceOf<T>>, ArithmeticError> {
 		let tau = state.interest_time(now);
 		let elapsed = tau.saturating_sub(vault.last_interest_time);
-		let principal_interest = math::interest_numerator(
-			math::accrual_rate(vault.debt.principal, vault.annual_rate),
-			elapsed,
-		)
-		.ok_or(ArithmeticError::Overflow)?;
+		let rate = math::accrual_rate(vault.debt.principal, vault.annual_rate);
+		let principal_interest =
+			math::interest_numerator(rate, elapsed).ok_or(ArithmeticError::Overflow)?;
 		let charge = |accrued: U256| {
 			math::charge_interest(accrued, vault.interest_prepaid).ok_or(ArithmeticError::Overflow)
 		};
 
+		if !Self::has_pending_redistribution(vault, state) {
+			return Ok(PendingTouch::interest_only(charge(principal_interest)?));
+		}
+
 		let redistribution = state.redistribution;
 		let snap = vault.redistribution_checkpoint;
 		let only_recipient = state.stakes.total == vault.redistribution_stake;
-		let pending_complement = !state.debt.pending_redistribution_principal.is_zero() ||
-			!state.pending_redistribution_collateral.is_zero() ||
-			!state.debt.pending_redistribution_accrual_rate.is_zero();
-		if (redistribution == snap && !(only_recipient && pending_complement)) ||
-			vault.redistribution_stake.is_zero()
-		{
-			let (interest, interest_prepaid) = charge(principal_interest)?;
-			return Ok(PendingTouch {
-				redistribution: DebtCollateral {
-					debt: BalanceOf::<T>::zero(),
-					collateral: BalanceOf::<T>::zero(),
-				},
-				accrual_rate: U256::zero(),
-				interest,
-				interest_prepaid,
-			});
-		}
-
+		let share = |delta: FixedU128, available: BalanceOf<T>| {
+			if only_recipient {
+				available
+			} else {
+				delta.saturating_mul_int(vault.redistribution_stake).min(available)
+			}
+		};
 		// A checkpoint never runs ahead of the branch accumulators, so an underflow is corruption.
 		let delta_principal = redistribution
 			.principal_per_stake
@@ -809,21 +847,8 @@ impl<T: Config> Pallet<T> {
 		let delta_collateral = redistribution
 			.collateral_per_stake
 			.defensive_saturating_sub(snap.collateral_per_stake);
-		let principal = if only_recipient {
-			state.debt.pending_redistribution_principal
-		} else {
-			delta_principal
-				.saturating_mul_int(vault.redistribution_stake)
-				.min(state.debt.pending_redistribution_principal)
-		};
-		let collateral = if only_recipient {
-			state.pending_redistribution_collateral
-		} else {
-			delta_collateral
-				.saturating_mul_int(vault.redistribution_stake)
-				.min(state.pending_redistribution_collateral)
-		};
-
+		let principal = share(delta_principal, state.debt.pending_redistribution_principal);
+		let collateral = share(delta_collateral, state.pending_redistribution_collateral);
 		let pool_accrual_rate = state.debt.pending_redistribution_accrual_rate;
 		let stake_accrual_rate = math::accrual_rate(vault.redistribution_stake, vault.annual_rate);
 		let accrual_rate = if only_recipient {
@@ -842,17 +867,16 @@ impl<T: Config> Pallet<T> {
 					.principal_time_per_stake
 					.ensure_sub(snap.principal_time_per_stake)?,
 			)?;
-		let (interest, interest_prepaid) =
-			math::scale_wide(stake_accrual_rate, principal_time, math::Direction::Up)
-				.and_then(|share| share.checked_add(principal_interest))
-				.ok_or(ArithmeticError::Overflow)
-				.and_then(charge)?;
+		let charged = math::scale_wide(stake_accrual_rate, principal_time, math::Direction::Up)
+			.and_then(|share| share.checked_add(principal_interest))
+			.ok_or(ArithmeticError::Overflow)
+			.and_then(charge)?;
 
 		Ok(PendingTouch {
 			redistribution: DebtCollateral { debt: principal, collateral },
 			accrual_rate,
-			interest,
-			interest_prepaid,
+			interest: charged.interest,
+			interest_prepaid: charged.prepaid,
 		})
 	}
 
@@ -863,11 +887,10 @@ impl<T: Config> Pallet<T> {
 		collateral_id: &CollateralIdOf<T>,
 		stable_id: &StableIdOf<T>,
 		owner: &T::AccountId,
-		accrued_state: &BranchState<T::AccountId, BalanceOf<T>>,
-		now: Millis,
+		accrued: &AccruedBranch<T::AccountId, BalanceOf<T>>,
 	) -> Result<BalanceOf<T>, DispatchError> {
 		let vault = Self::vault_of(collateral_id, stable_id, owner)?;
-		let pending = Self::pending_touch_for(&vault, accrued_state, now)?;
+		let pending = Self::pending_touch_for(&vault, &accrued.state, accrued.now)?;
 		vault
 			.debt
 			.principal
@@ -900,7 +923,7 @@ impl<T: Config> Pallet<T> {
 		initial_debt: BalanceOf<T>,
 		annual_rate: FixedU128,
 		now: Millis,
-	) -> Result<(Vault<BalanceOf<T>>, BalanceOf<T>), DispatchError> {
+	) -> Result<OpenedVault<BalanceOf<T>>, DispatchError> {
 		let redistribution_stake = state.stake_for(collateral).ok_or(ArithmeticError::Overflow)?;
 		let mut vault = Vault {
 			collateral,
@@ -913,8 +936,8 @@ impl<T: Config> Pallet<T> {
 			redistribution_checkpoint: state.redistribution,
 		};
 		state.replace_vault(None, Some(&vault))?;
-		let fee = Self::apply_upfront_fee(state, config, &mut vault, initial_debt)?;
-		Ok((vault, fee))
+		let upfront_fee = Self::apply_upfront_fee(state, config, &mut vault, initial_debt)?;
+		Ok(OpenedVault { vault, upfront_fee })
 	}
 
 	fn avg_rate(state: &BranchState<T::AccountId, BalanceOf<T>>) -> FixedU128 {
@@ -1031,15 +1054,12 @@ impl<T: Config> Pallet<T> {
 	pub(crate) fn accrued_branch_view(
 		collateral_id: &CollateralIdOf<T>,
 		stable_id: &StableIdOf<T>,
-	) -> Result<
-		(BranchConfig<BalanceOf<T>>, BranchState<T::AccountId, BalanceOf<T>>, Millis),
-		DispatchError,
-	> {
+	) -> Result<AccruedBranch<T::AccountId, BalanceOf<T>>, DispatchError> {
 		let now = T::TimeProvider::now();
 		let branch = Self::branch_of(collateral_id, stable_id)?;
 		let mut state = branch.state;
 		Self::accrue_aggregate_interest(&mut state, now)?;
-		Ok((branch.config, state, now))
+		Ok(AccruedBranch { config: branch.config, state, now })
 	}
 
 	/// Read and fully touch one vault into an isolated branch draft.
@@ -1051,7 +1071,8 @@ impl<T: Config> Pallet<T> {
 		stable_id: &StableIdOf<T>,
 		owner: &T::AccountId,
 	) -> Result<TouchedVaultDraft<T::AccountId, BalanceOf<T>>, DispatchError> {
-		let (config, mut state, now) = Self::accrued_branch_view(collateral_id, stable_id)?;
+		let AccruedBranch { config, mut state, now } =
+			Self::accrued_branch_view(collateral_id, stable_id)?;
 		let (vault, status) = Self::touched_row(collateral_id, stable_id, owner, &mut state, now)?;
 		Ok(TouchedVaultDraft { config, state, vault, status })
 	}

@@ -802,8 +802,7 @@ pub mod pallet {
 			collateral_id: CollateralIdOf<T>,
 			stable_id: StableIdOf<T>,
 		) -> Result<BranchState<T::AccountId, BalanceOf<T>>, DispatchError> {
-			let (_, state, _) = Self::accrued_branch_view(&collateral_id, &stable_id)?;
-			Ok(state)
+			Ok(Self::accrued_branch_view(&collateral_id, &stable_id)?.state)
 		}
 
 		/// Returns a stablecoin's fully accrued debt across all of its branches, and the global
@@ -850,19 +849,19 @@ pub mod pallet {
 			max_steps: u32,
 		) -> Result<(BalanceOf<T>, bool), DispatchError> {
 			// All vault projections must use the same accrued branch state.
-			let (_, accrued, now) = Self::accrued_branch_view(&collateral_id, &stable_id)?;
+			let accrued = Self::accrued_branch_view(&collateral_id, &stable_id)?;
 			let rate_list = VaultListId::Rate(collateral_id.clone(), stable_id.clone());
 			let below_rate = T::VaultLists::iter_from_tail(rate_list.clone()).take_while(|owner| {
 				T::VaultLists::priority(&rate_list, owner).is_some_and(|priority| priority < rate)
 			});
 			let mut in_front =
 				T::VaultLists::iter_from_tail(recovery::list_id::<T>(&collateral_id, &stable_id))
-					.chain(accrued.dormant_redemption_target.clone())
+					.chain(accrued.state.dormant_redemption_target.clone())
 					.chain(below_rate);
 			let mut total = BalanceOf::<T>::zero();
 			for owner in in_front.by_ref().take(max_steps.saturated_into()) {
 				let debt =
-					Self::projected_vault_debt(&collateral_id, &stable_id, &owner, &accrued, now)?;
+					Self::projected_vault_debt(&collateral_id, &stable_id, &owner, &accrued)?;
 				total.ensure_add_assign(debt)?;
 			}
 			Ok((total, in_front.next().is_some()))
