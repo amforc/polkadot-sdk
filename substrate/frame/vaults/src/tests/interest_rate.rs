@@ -2,7 +2,7 @@ use crate::{
 	math::INTEREST_DENOMINATOR as UNIT,
 	mock::*,
 	tests::{assert_event, percent, vault_events, vault_status, ONE_DAY_MS, ONE_YEAR_MS},
-	UnattributedInterest::Accrued,
+	UnattributedInterest::{Accrued, Advanced},
 };
 
 fn interest_time_at(asset: AssetId, now: Moment) -> Moment {
@@ -542,4 +542,21 @@ fn closed_vault_rounding_does_not_reduce_survivor_debt() {
 			let state = market_state(DOT, STABLE);
 			assert_eq!(Vaults::accrued_branch_debt(&state, Timestamp::get()), 2_100);
 		});
+}
+
+#[test]
+fn try_state_detects_an_advance_left_by_a_closed_vault() {
+	ExtBuilder::default().branch(DOT, STABLE).build_and_execute(|| {
+		assert_ok!(open(1, DOT, STABLE, 1_000, 1_000, percent(5)));
+		hypothetically!({
+			mutate_branch_state(DOT, STABLE, |state| {
+				state.debt.unattributed_interest = Advanced(UNIT.into());
+			});
+			advance_time(ONE_YEAR_MS);
+			assert_eq!(
+				crate::try_state::do_try_state::<Test>(),
+				Err("projected branch debt below exact row debts".into())
+			);
+		});
+	});
 }

@@ -9,7 +9,7 @@ use crate::{
 		BalanceOf, BranchOf, Branches, CollateralIdOf, Config, GlobalDebtCeilings, HoldReason,
 		Millis, Pallet, StableIdOf, StablecoinDebt, StablecoinMarkets, VaultListIdOf, Vaults,
 	},
-	types::VaultListId,
+	types::{UnattributedInterest, Vault, VaultListId},
 	utility_impls::BranchContribution,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -26,8 +26,7 @@ use linked_list_interface::SortedListInterface;
 
 pub fn do_try_state<T: Config>() -> Result<(), TryRuntimeError> {
 	let now = T::TimeProvider::now();
-	// Owner-hold invariant accumulator: filled per branch inside
-	// `check_branch_identities`' single vault pass, then checked once below.
+	// Each branch contributes to the same owner hold across all stable assets.
 	let mut owner_collateral: BTreeMap<(CollateralIdOf<T>, T::AccountId), BalanceOf<T>> =
 		BTreeMap::new();
 	// Derived-index accumulators, recomputed in full from the authoritative registry.
@@ -60,32 +59,8 @@ pub fn do_try_state<T: Config>() -> Result<(), TryRuntimeError> {
 					.map_err(|_| "branch pending-interest numerator overflow")?,
 			)
 			.ok_or("stablecoin pending-interest numerator overflow")?;
-		let (collateral_id, stable_id) = (&collateral_id, &stable_id);
-		check_branch_config::<T>(stable_id, &branch)?;
-		let rate_list = VaultListId::Rate(collateral_id.clone(), stable_id.clone());
-		let recovery_list = VaultListId::FinalRecovery(collateral_id.clone(), stable_id.clone());
-		check_branch_identities::<T>(
-			collateral_id,
-			stable_id,
-			&branch,
-			&rate_list,
-			&recovery_list,
-			now,
-			&mut owner_collateral,
-		)?;
-		// The slot exposes redemption dust, so a debt-free Dormant vault cannot occupy it.
-		if let Some(owner) = branch.state.dormant_redemption_target.clone() {
-			let vault = Pallet::<T>::vault_of(collateral_id, stable_id, &owner)
-				.map_err(|_| "dormant_redemption_target points at missing vault")?;
-			ensure!(
-				Pallet::<T>::vault_status_of(collateral_id, stable_id, &owner).is_dormant(),
-				"dormant_redemption_target points at non-Dormant"
-			);
-			ensure!(
-				!vault.debt.total().is_zero(),
-				"dormant_redemption_target points at a debt-free vault"
-			);
-		}
+		check_branch_config::<T>(&stable_id, &branch)?;
+		BranchAudit::<T> { collateral_id, stable_id, branch, now }.check(&mut owner_collateral)?;
 	}
 
 	check_owner_holds::<T>(owner_collateral)?;
@@ -183,7 +158,7 @@ fn check_stablecoin_markets<T: Config>(
 
 /// Owner-hold invariant: per `(owner, collateral C)`, the owner's
 /// `VaultCollateral` hold on `C` equals the sum of `vault.collateral` across
-/// every stablecoin branch on `C`. The sum is accumulated in `check_branch_identities`'
+/// every stablecoin branch on `C`. The sum is accumulated in `BranchAudit::check`
 /// single vault pass; here we only compare it against the on-chain hold. With one
 /// stablecoin per collateral this collapses to a single term.
 fn check_owner_holds<T: Config>(
@@ -200,38 +175,118 @@ fn check_owner_holds<T: Config>(
 	Ok(())
 }
 
-/// Single pass over `Vaults::<T>::iter_prefix(c)`: per-vault membership and
-/// interest-clock invariants, and redistribution accounting sums. The sums
-/// are checked, not saturating, so an overflow is diagnosed rather than
-/// silently absorbed into a saturated comparison.
-fn check_branch_identities<T: Config>(
-	collateral_id: &CollateralIdOf<T>,
-	stable_id: &StableIdOf<T>,
-	branch: &BranchOf<T>,
-	rate_list: &VaultListIdOf<T>,
-	recovery_list: &VaultListIdOf<T>,
+/// Shared inputs for the offline branch and FIFO scans.
+struct BranchAudit<T: Config> {
+	collateral_id: CollateralIdOf<T>,
+	stable_id: StableIdOf<T>,
+	branch: BranchOf<T>,
 	now: Millis,
-	owner_collateral: &mut BTreeMap<(CollateralIdOf<T>, T::AccountId), BalanceOf<T>>,
-) -> Result<(), TryRuntimeError> {
-	let state = &branch.state;
-	let tau = state.interest_time(now);
-	ensure!(
-		state.debt.last_interest_time <= tau,
-		"branch last_interest_time ahead of interest_time(now)"
-	);
-	let mut sum_stake = BalanceOf::<T>::zero();
-	let mut sum_market_collateral = BalanceOf::<T>::zero();
-	let mut sum_principal = BalanceOf::<T>::zero();
-	let mut sum_interest = BalanceOf::<T>::zero();
-	let mut sum_accrual_rate = U256::zero();
-	let mut sum_stake_accrual_rate = U256::zero();
-	let mut sum_claimable_accrual_rate = U256::zero();
-	let mut sum_eligible_collateral = BalanceOf::<T>::zero();
-	let mut rate_members: usize = 0;
-	let mut recovery_members: usize = 0;
+}
 
-	for (owner, record) in Vaults::<T>::iter_prefix((collateral_id, stable_id)) {
-		let vault = record.vault;
+#[derive(Default)]
+struct Sums<Balance> {
+	stake: Balance,
+	market_collateral: Balance,
+	principal: Balance,
+	interest: Balance,
+	accrual_rate: U256,
+	stake_accrual_rate: U256,
+	claimable_accrual_rate: U256,
+	eligible_collateral: Balance,
+	projected_debt: U256,
+}
+
+impl<T: Config> BranchAudit<T> {
+	fn check(
+		&self,
+		owner_collateral: &mut BTreeMap<(CollateralIdOf<T>, T::AccountId), BalanceOf<T>>,
+	) -> Result<(), TryRuntimeError> {
+		let Self { collateral_id, stable_id, .. } = self;
+		let rate_list = VaultListId::Rate(collateral_id.clone(), stable_id.clone());
+		let recovery_list = VaultListId::FinalRecovery(collateral_id.clone(), stable_id.clone());
+		self.check_clock()?;
+		self.check_dormant_target()?;
+		let mut sums = Sums::default();
+		let mut rate_members: usize = 0;
+		let mut recovery_members = BTreeSet::new();
+		for (owner, record) in Vaults::<T>::iter_prefix((collateral_id, stable_id)) {
+			let vault = record.vault;
+			self.check_row(&vault)?;
+			let in_rate_index = T::VaultLists::contains(&rate_list, &owner);
+			let in_recovery = T::VaultLists::contains(&recovery_list, &owner);
+			ensure!(!(in_rate_index && in_recovery), "vault in both rate index and recovery FIFO");
+			if in_rate_index {
+				rate_members = rate_members.checked_add(1).ok_or("rate member count overflow")?;
+			}
+			if in_recovery {
+				recovery_members.insert(owner.clone());
+			}
+			// The row carries this branch's share of the owner's hold; the cross-branch
+			// owner-hold invariant (`Σ_stablecoins vault.collateral == hold`) is
+			// accumulated here and checked once, globally, in `do_try_state`.
+			let owner_entry = owner_collateral.entry((collateral_id.clone(), owner)).or_default();
+			*owner_entry = owner_entry
+				.checked_add(&vault.collateral)
+				.ok_or("owner collateral sum overflow")?;
+			Self::add_row(&mut sums, &vault)?;
+			self.add_projected_debt(&mut sums, &vault)?;
+			if in_recovery {
+				ensure!(!vault.debt.total().is_zero(), "debt-free recovery member");
+				ensure!(
+					vault.redistribution_stake.is_zero(),
+					"FinalRecovery vault has non-zero redistribution_stake"
+				);
+				continue;
+			}
+			if in_rate_index {
+				ensure!(!vault.debt.total().is_zero(), "debt-free vault remains in the rate index");
+			}
+			self.add_stake(&mut sums, &vault)?;
+		}
+		ensure!(
+			T::VaultLists::iter_from_tail(rate_list)
+				.take(rate_members.saturating_add(1))
+				.count() ==
+				rate_members,
+			"rate index holds a node with no vault row"
+		);
+		Self::check_recovery(recovery_list, recovery_members)?;
+		self.check_projected_debt(&sums)?;
+		self.check_totals(&sums)?;
+		self.check_custody(sums.market_collateral)
+	}
+
+	fn check_dormant_target(&self) -> Result<(), TryRuntimeError> {
+		let Self { collateral_id, stable_id, branch, .. } = self;
+		// The slot exposes redemption dust, so a debt-free Dormant vault cannot occupy it.
+		if let Some(owner) = branch.state.dormant_redemption_target.clone() {
+			let vault = Pallet::<T>::vault_of(collateral_id, stable_id, &owner)
+				.map_err(|_| "dormant_redemption_target points at missing vault")?;
+			ensure!(
+				Pallet::<T>::vault_status_of(collateral_id, stable_id, &owner).is_dormant(),
+				"dormant_redemption_target points at non-Dormant"
+			);
+			ensure!(
+				!vault.debt.total().is_zero(),
+				"dormant_redemption_target points at a debt-free vault"
+			);
+		}
+		Ok(())
+	}
+
+	fn check_clock(&self) -> Result<(), TryRuntimeError> {
+		let tau = self.branch.state.interest_time(self.now);
+		let state = &self.branch.state;
+		ensure!(
+			state.debt.last_interest_time <= tau,
+			"branch last_interest_time ahead of interest_time(now)"
+		);
+		Ok(())
+	}
+
+	fn check_row(&self, vault: &Vault<BalanceOf<T>>) -> Result<(), TryRuntimeError> {
+		let tau = self.branch.state.interest_time(self.now);
+		let state = &self.branch.state;
 		ensure!(
 			vault.last_interest_time <= tau,
 			"vault last_interest_time ahead of interest_time(now)"
@@ -257,49 +312,41 @@ fn check_branch_identities<T: Config>(
 		if vault.debt.total().is_zero() {
 			ensure!(vault.interest_prepaid == 0, "debt-free vault carries prepaid interest");
 		}
-		let in_rate_index = T::VaultLists::contains(rate_list, &owner);
-		let in_recovery = T::VaultLists::contains(recovery_list, &owner);
-		ensure!(!(in_rate_index && in_recovery), "vault in both rate index and recovery FIFO");
-		if in_rate_index {
-			rate_members = rate_members.checked_add(1).ok_or("rate member count overflow")?;
-		}
-		if in_recovery {
-			recovery_members =
-				recovery_members.checked_add(1).ok_or("recovery member count overflow")?;
-		}
-		// The row carries this branch's share of the owner's hold; the cross-branch
-		// owner-hold invariant (`Σ_stablecoins vault.collateral == hold`) is
-		// accumulated here and checked once, globally, in `do_try_state`.
-		let owner_entry =
-			owner_collateral.entry((collateral_id.clone(), owner.clone())).or_default();
-		*owner_entry = owner_entry
-			.checked_add(&vault.collateral)
-			.ok_or("owner collateral sum overflow")?;
-		sum_market_collateral = sum_market_collateral
+		Ok(())
+	}
+
+	fn add_row(
+		sums: &mut Sums<BalanceOf<T>>,
+		vault: &Vault<BalanceOf<T>>,
+	) -> Result<(), TryRuntimeError> {
+		sums.market_collateral = sums
+			.market_collateral
 			.checked_add(&vault.collateral)
 			.ok_or("branch collateral sum overflow")?;
 		// Every row — FinalRecovery included — keeps its debt attached to the
 		// branch aggregates; only the stake is detached while in the FIFO.
-		sum_principal = sum_principal
+		sums.principal = sums
+			.principal
 			.checked_add(&vault.debt.principal)
 			.ok_or("branch principal sum overflow")?;
-		sum_interest = sum_interest
+		sums.interest = sums
+			.interest
 			.checked_add(&vault.debt.interest)
 			.ok_or("branch interest sum overflow")?;
-		sum_accrual_rate = sum_accrual_rate
+		sums.accrual_rate = sums
+			.accrual_rate
 			.checked_add(math::accrual_rate(vault.debt.principal, vault.annual_rate))
 			.ok_or("accrual rate sum overflow")?;
-		if in_recovery {
-			ensure!(
-				vault.redistribution_stake.is_zero(),
-				"FinalRecovery vault has non-zero redistribution_stake"
-			);
-			continue;
-		}
-		if in_rate_index {
-			ensure!(!vault.debt.total().is_zero(), "debt-free vault remains in the rate index");
-		}
-		// Redistribution can give debt to Dormant vaults that ordinary redemption cannot target.
+		Ok(())
+	}
+
+	fn add_stake(
+		&self,
+		sums: &mut Sums<BalanceOf<T>>,
+		vault: &Vault<BalanceOf<T>>,
+	) -> Result<(), TryRuntimeError> {
+		// Redistribution can give debt to Dormant vaults that ordinary redemption cannot
+		// target.
 		if vault.collateral.is_zero() {
 			ensure!(
 				vault.redistribution_stake.is_zero(),
@@ -311,16 +358,20 @@ fn check_branch_identities<T: Config>(
 				"eligible vault with collateral has zero redistribution stake"
 			);
 		}
-		sum_stake = sum_stake
+		let state = &self.branch.state;
+		sums.stake = sums
+			.stake
 			.checked_add(&vault.redistribution_stake)
 			.ok_or("branch stake sum overflow")?;
 		if !vault.redistribution_stake.is_zero() {
-			sum_eligible_collateral = sum_eligible_collateral
+			sums.eligible_collateral = sums
+				.eligible_collateral
 				.checked_add(&vault.collateral)
 				.ok_or("eligible collateral sum overflow")?;
 			let stake_accrual_rate =
 				math::accrual_rate(vault.redistribution_stake, vault.annual_rate);
-			sum_stake_accrual_rate = sum_stake_accrual_rate
+			sums.stake_accrual_rate = sums
+				.stake_accrual_rate
 				.checked_add(stake_accrual_rate)
 				.ok_or("stake accrual rate sum overflow")?;
 			let unclaimed = state
@@ -330,79 +381,133 @@ fn check_branch_identities<T: Config>(
 				.ok_or("vault redistribution checkpoint is ahead of branch totals")?;
 			let claimable = math::claimable_accrual_rate(stake_accrual_rate, unclaimed)
 				.ok_or("claimable redistribution accrual rate overflow")?;
-			sum_claimable_accrual_rate = sum_claimable_accrual_rate
+			sums.claimable_accrual_rate = sums
+				.claimable_accrual_rate
 				.checked_add(claimable)
 				.ok_or("claimable redistribution accrual rate sum overflow")?;
 		}
+		Ok(())
 	}
-	// Each member counted above is a distinct vault row, so equal counts leave no list node
-	// without a row: an orphan would be redeemed against, or recovered, with nothing behind it.
-	ensure!(
-		T::VaultLists::iter_from_tail(rate_list.clone()).count() == rate_members,
-		"rate index holds a node with no vault row"
-	);
-	ensure!(
-		T::VaultLists::iter_from_tail(recovery_list.clone()).count() == recovery_members,
-		"recovery FIFO holds a node with no vault row"
-	);
 
-	ensure!(
-		state.stakes.total == sum_stake,
-		"total_stakes != Σ eligible vault.redistribution_stake"
-	);
-	ensure!(
-		state.stakes.accrual_rate == sum_stake_accrual_rate,
-		"stake accrual rate != exact Σ rate · stake"
-	);
-	ensure!(state.debt.principal == sum_principal, "branch principal != Σ vault principal");
-	ensure!(
-		state.debt.attributed_interest == sum_interest,
-		"attributed interest != Σ vault interest"
-	);
-	let expected_accrual_rate = sum_accrual_rate
-		.checked_add(state.debt.pending_redistribution_accrual_rate)
-		.ok_or("accrual rate plus pending sum overflow")?;
-	ensure!(
-		state.debt.accrual_rate == expected_accrual_rate,
-		"accrual rate != Σ vault accrual rate + pending redistribution accrual rate"
-	);
-	let expected_basis = sum_eligible_collateral
-		.checked_add(&state.pending_redistribution_collateral)
-		.ok_or("redistribution collateral basis overflow")?;
-	ensure!(
-		state.stakes.collateral_basis == expected_basis,
-		"stake collateral basis != eligible rows + pending collateral"
-	);
-	// The pool is posted rounded down and claimed rounded up, so the branch never projects
-	// interest on an accrual rate that its vaults will not claim.
-	ensure!(
-		state.debt.pending_redistribution_accrual_rate <= sum_claimable_accrual_rate,
-		"pending redistribution accrual rate exceeds what vaults can claim"
-	);
+	fn check_recovery(
+		recovery_list: VaultListIdOf<T>,
+		mut members: BTreeSet<T::AccountId>,
+	) -> Result<(), TryRuntimeError> {
+		// Bound the walk even if links cycle. Every indexed vault must occur exactly once.
+		let limit = members.len().checked_add(1).ok_or("recovery count overflow")?;
+		for owner in T::VaultLists::iter_from_tail(recovery_list).take(limit) {
+			ensure!(members.remove(&owner), "recovery FIFO holds a node with no vault row");
+		}
+		ensure!(members.is_empty(), "unreachable recovery node");
+		Ok(())
+	}
 
-	let redistribution_account = Pallet::<T>::redistribution_account(collateral_id, stable_id);
-	let held_redistribution = T::CollateralAssets::balance_on_hold(
-		collateral_id.clone(),
-		&HoldReason::VaultCollateral.into(),
-		&redistribution_account,
-	);
-	ensure!(
-		held_redistribution == state.pending_redistribution_collateral,
-		"redistribution account hold != pending collateral"
-	);
-	// A hold must leave the asset's minimum balance free, so the registration seed has to survive
-	// every seizure for the next one to succeed.
-	let custody_free = T::CollateralAssets::balance(collateral_id.clone(), &redistribution_account);
-	ensure!(
-		custody_free >= T::CollateralAssets::minimum_balance(collateral_id.clone()),
-		"redistribution account free balance below the collateral minimum"
-	);
-	let expected_total_collateral = sum_market_collateral
-		.checked_add(&state.pending_redistribution_collateral)
-		.ok_or("total collateral sum overflow")?;
-	ensure!(
-		state.total_collateral == expected_total_collateral,
-		"total_collateral != rows + pending redistribution collateral"
-	);
-	Ok(())
+	fn add_projected_debt(
+		&self,
+		sums: &mut Sums<BalanceOf<T>>,
+		vault: &Vault<BalanceOf<T>>,
+	) -> Result<(), TryRuntimeError> {
+		let touch = Pallet::<T>::pending_touch_for(vault, &self.branch.state, self.now)
+			.map_err(|_| "row touch projection failed")?;
+		let debt = vault
+			.debt
+			.principal
+			.checked_add(&vault.debt.interest)
+			.ok_or("row debt overflow")?;
+		let projected = math::debt_numerator(debt)
+			.checked_add(math::debt_numerator(touch.redistribution.debt))
+			.and_then(|n| n.checked_add(math::debt_numerator(touch.interest)))
+			.and_then(|n| n.checked_sub(U256::from(touch.interest_prepaid)))
+			.ok_or("row debt projection overflow")?;
+		sums.projected_debt = sums
+			.projected_debt
+			.checked_add(projected)
+			.ok_or("projected debt sum overflow")?;
+		Ok(())
+	}
+
+	fn check_projected_debt(&self, sums: &Sums<BalanceOf<T>>) -> Result<(), TryRuntimeError> {
+		let state = &self.branch.state;
+		let projected = Pallet::<T>::accrued_branch_debt(state, self.now);
+		ensure!(
+			math::debt_numerator(projected) >= sums.projected_debt,
+			"projected branch debt below exact row debts"
+		);
+		Ok(())
+	}
+
+	fn check_totals(&self, sums: &Sums<BalanceOf<T>>) -> Result<(), TryRuntimeError> {
+		let state = &self.branch.state;
+		ensure!(
+			state.stakes.total == sums.stake,
+			"total_stakes != Σ eligible vault.redistribution_stake"
+		);
+		ensure!(
+			state.stakes.accrual_rate == sums.stake_accrual_rate,
+			"stake accrual rate != exact Σ rate · stake"
+		);
+		ensure!(state.debt.principal == sums.principal, "branch principal != Σ vault principal");
+		ensure!(
+			state.debt.attributed_interest == sums.interest,
+			"attributed interest != Σ vault interest"
+		);
+		ensure!(
+			state.debt.unattributed_interest != UnattributedInterest::Advanced(0.into()),
+			"unattributed interest stored as a zero advance"
+		);
+		let expected_accrual_rate = sums
+			.accrual_rate
+			.checked_add(state.debt.pending_redistribution_accrual_rate)
+			.ok_or("accrual rate plus pending sum overflow")?;
+		ensure!(
+			state.debt.accrual_rate == expected_accrual_rate,
+			"accrual rate != Σ vault accrual rate + pending redistribution accrual rate"
+		);
+		let expected_basis = sums
+			.eligible_collateral
+			.checked_add(&state.pending_redistribution_collateral)
+			.ok_or("redistribution collateral basis overflow")?;
+		ensure!(
+			state.stakes.collateral_basis == expected_basis,
+			"stake collateral basis != eligible rows + pending collateral"
+		);
+		// The pool is posted rounded down and claimed rounded up, so the branch never projects
+		// interest on an accrual rate that its vaults will not claim.
+		ensure!(
+			state.debt.pending_redistribution_accrual_rate <= sums.claimable_accrual_rate,
+			"pending redistribution accrual rate exceeds what vaults can claim"
+		);
+		Ok(())
+	}
+
+	fn check_custody(&self, sum_market_collateral: BalanceOf<T>) -> Result<(), TryRuntimeError> {
+		let Self { collateral_id, stable_id, .. } = self;
+		let state = &self.branch.state;
+		let redistribution_account = Pallet::<T>::redistribution_account(collateral_id, stable_id);
+		let held_redistribution = T::CollateralAssets::balance_on_hold(
+			collateral_id.clone(),
+			&HoldReason::VaultCollateral.into(),
+			&redistribution_account,
+		);
+		ensure!(
+			held_redistribution == state.pending_redistribution_collateral,
+			"redistribution account hold != pending collateral"
+		);
+		// A hold must leave the asset's minimum balance free, so the registration seed has to
+		// survive every seizure for the next one to succeed.
+		let custody_free =
+			T::CollateralAssets::balance(collateral_id.clone(), &redistribution_account);
+		ensure!(
+			custody_free >= T::CollateralAssets::minimum_balance(collateral_id.clone()),
+			"redistribution account free balance below the collateral minimum"
+		);
+		let expected_total_collateral = sum_market_collateral
+			.checked_add(&state.pending_redistribution_collateral)
+			.ok_or("total collateral sum overflow")?;
+		ensure!(
+			state.total_collateral == expected_total_collateral,
+			"total_collateral != rows + pending redistribution collateral"
+		);
+		Ok(())
+	}
 }
