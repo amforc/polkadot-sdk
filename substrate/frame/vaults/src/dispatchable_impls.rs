@@ -312,10 +312,7 @@ impl<T: Config> Pallet<T> {
 			Error::<T>::StableCollateralCollision
 		);
 		StablecoinMarkets::<T>::try_mutate(&stable_key, |maybe| {
-			let markets = maybe
-				.unwrap_or_default()
-				.ensure_add(1)
-				.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+			let markets = maybe.unwrap_or_default().ensure_add(1)?;
 			*maybe = Some(markets);
 			Ok(markets)
 		})

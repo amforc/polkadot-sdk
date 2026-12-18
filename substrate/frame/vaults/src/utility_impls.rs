@@ -133,14 +133,10 @@ impl<T: Config> Pallet<T> {
 		let interest_to_mint = state
 			.debt
 			.attribute_interest(pending.interest)
-			.ok_or(Error::<T>::ArithmeticOverflow)?;
+			.ok_or(ArithmeticError::Overflow)?;
 
 		if !pending.interest.is_zero() {
-			vault
-				.debt
-				.interest
-				.ensure_add_assign(pending.interest)
-				.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+			vault.debt.interest.ensure_add_assign(pending.interest)?;
 		}
 		vault.interest_prepaid = pending.interest_prepaid;
 		let accounted_before = vault.clone();
@@ -149,22 +145,15 @@ impl<T: Config> Pallet<T> {
 			!pending.accrual_rate.is_zero()
 		{
 			state.consume_redistribution(pending.redistribution, pending.accrual_rate)?;
-			vault
-				.debt
-				.principal
-				.ensure_add_assign(pending.redistribution.debt)
-				.map_err(|_| Error::<T>::ArithmeticOverflow)?;
-			vault
-				.collateral
-				.ensure_add_assign(pending.redistribution.collateral)
-				.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+			vault.debt.principal.ensure_add_assign(pending.redistribution.debt)?;
+			vault.collateral.ensure_add_assign(pending.redistribution.collateral)?;
 		}
 		vault.redistribution_checkpoint = state.redistribution;
 		vault.last_interest_time = state.interest_time(now);
 		vault.redistribution_stake = if status.is_final_recovery() {
 			Zero::zero()
 		} else {
-			state.stake_for(vault.collateral).ok_or(Error::<T>::ArithmeticOverflow)?
+			state.stake_for(vault.collateral).ok_or(ArithmeticError::Overflow)?
 		};
 
 		state.replace_vault(Some(&accounted_before), Some(vault))?;
@@ -249,22 +238,19 @@ impl<T: Config> Pallet<T> {
 	) -> Result<StablecoinDebtState<BalanceOf<T>>, DispatchError> {
 		let elapsed = now.saturating_sub(total.last_update);
 		let window = math::interest_numerator(total.active_accrual_rate, elapsed)
-			.ok_or(Error::<T>::ArithmeticOverflow)?;
+			.ok_or(ArithmeticError::Overflow)?;
 		total.pending_interest = total
 			.pending_interest
-			.ensure_add(window)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?
+			.ensure_add(window)?
 			.checked_sub(before.pending_interest)
 			.defensive_ok_or(DispatchError::Corruption)?
-			.ensure_add(after.pending_interest)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+			.ensure_add(after.pending_interest)?;
 		total.last_update = now;
 		total.active_accrual_rate = total
 			.active_accrual_rate
 			.checked_sub(before.active_accrual_rate)
 			.defensive_ok_or(DispatchError::Corruption)?
-			.ensure_add(after.active_accrual_rate)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+			.ensure_add(after.active_accrual_rate)?;
 		total.outstanding =
 			Self::shifted_total(total.outstanding, before.outstanding, after.outstanding)?;
 		Ok(total)
@@ -285,11 +271,8 @@ impl<T: Config> Pallet<T> {
 		let total = StablecoinDebt::<T>::get(stable_id);
 		let projected = Self::updated_stablecoin_debt(total, before, &after, now)?;
 		let pending = math::interest_units_ceil(projected.pending_interest)
-			.ok_or(Error::<T>::ArithmeticOverflow)?;
-		projected
-			.outstanding
-			.ensure_add(pending)
-			.map_err(|_| Error::<T>::ArithmeticOverflow.into())
+			.ok_or(ArithmeticError::Overflow)?;
+		projected.outstanding.ensure_add(pending).map_err(Into::into)
 	}
 
 	/// Derive the complete aggregate contribution of one branch at `now`.
@@ -319,7 +302,7 @@ impl<T: Config> Pallet<T> {
 			.and_then(|window| {
 				window.checked_add(U256::from(state.debt.aggregate_interest_remainder))
 			})
-			.ok_or_else(|| Error::<T>::ArithmeticOverflow.into())
+			.ok_or_else(|| ArithmeticError::Overflow.into())
 	}
 
 	/// Fully accrued debt across every branch issuing `stable_id`.
@@ -349,7 +332,7 @@ impl<T: Config> Pallet<T> {
 			.checked_sub(&before)
 			.defensive_ok_or(DispatchError::Corruption)?
 			.ensure_add(after)
-			.map_err(|_| Error::<T>::ArithmeticOverflow.into())
+			.map_err(Into::into)
 	}
 
 	/// Returns a vault, or `VaultNotFound` if it does not exist.
@@ -571,9 +554,8 @@ impl<T: Config> Pallet<T> {
 			return Ok(BalanceOf::<T>::zero());
 		}
 		let (accrued, remainder) = math::split_interest(Self::branch_pending_interest(state, now)?)
-			.ok_or(Error::<T>::ArithmeticOverflow)?;
-		let new_interest =
-			state.debt.accrue_aggregate(accrued).ok_or(Error::<T>::ArithmeticOverflow)?;
+			.ok_or(ArithmeticError::Overflow)?;
+		let new_interest = state.debt.accrue_aggregate(accrued).ok_or(ArithmeticError::Overflow)?;
 		state.debt.aggregate_interest_remainder = remainder;
 		state.debt.last_interest_time = tau;
 		Ok(new_interest)
@@ -892,7 +874,7 @@ impl<T: Config> Pallet<T> {
 			.ensure_add(vault.debt.interest)
 			.and_then(|debt| debt.ensure_add(pending.interest))
 			.and_then(|debt| debt.ensure_add(pending.redistribution.debt))
-			.map_err(|_| Error::<T>::ArithmeticOverflow.into())
+			.map_err(Into::into)
 	}
 
 	/// Reads one vault row with its status and touches it against `state`, accrued to `now`.
@@ -919,8 +901,7 @@ impl<T: Config> Pallet<T> {
 		annual_rate: FixedU128,
 		now: Millis,
 	) -> Result<(Vault<BalanceOf<T>>, BalanceOf<T>), DispatchError> {
-		let redistribution_stake =
-			state.stake_for(collateral).ok_or(Error::<T>::ArithmeticOverflow)?;
+		let redistribution_stake = state.stake_for(collateral).ok_or(ArithmeticError::Overflow)?;
 		let mut vault = Vault {
 			collateral,
 			debt: DebtBreakdown { principal: initial_debt, interest: BalanceOf::<T>::zero() },
@@ -954,16 +935,8 @@ impl<T: Config> Pallet<T> {
 		let avg = Self::avg_rate(state);
 		let fee = math::simple_interest_ceil(fee_base, avg, config.upfront_fee_period);
 		if !fee.is_zero() {
-			vault
-				.debt
-				.interest
-				.ensure_add_assign(fee)
-				.map_err(|_| Error::<T>::ArithmeticOverflow)?;
-			state
-				.debt
-				.minted_interest
-				.ensure_add_assign(fee)
-				.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+			vault.debt.interest.ensure_add_assign(fee)?;
+			state.debt.minted_interest.ensure_add_assign(fee)?;
 		}
 		Ok(fee)
 	}
@@ -989,11 +962,7 @@ impl<T: Config> Pallet<T> {
 			BalanceOf::<T>::zero()
 		};
 		let before = vault.clone();
-		vault
-			.debt
-			.principal
-			.ensure_add_assign(debt_increase)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+		vault.debt.principal.ensure_add_assign(debt_increase)?;
 		vault.annual_rate = new_rate;
 		if rate_changed {
 			vault.last_rate_update = now;

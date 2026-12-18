@@ -6,7 +6,7 @@ use crate::{
 	recovery,
 	types::{DebtCollateral, LiquidationSnapshot, Vault, VaultStatus},
 };
-use frame::prelude::*;
+use frame::{arithmetic::ArithmeticError, prelude::*};
 use linked_list_interface::{Outcome, Position as ListPosition, SortedListInterface};
 use stablecoin_primitives::RedemptionStepSnapshot;
 
@@ -169,12 +169,7 @@ impl<T: Config> VaultOp<T> {
 	fn detach(&mut self, collateral_out: BalanceOf<T>) -> DispatchResult {
 		self.leave_position()?;
 		self.ctx.branch.state.replace_vault(Some(&self.vault), None)?;
-		self.ctx
-			.branch
-			.state
-			.total_collateral
-			.ensure_sub_assign(collateral_out)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+		self.ctx.branch.state.total_collateral.ensure_sub_assign(collateral_out)?;
 		Ok(())
 	}
 
@@ -277,7 +272,7 @@ impl<T: Config> VaultOp<T> {
 				.branch
 				.state
 				.stake_for(self.vault.collateral)
-				.ok_or(Error::<T>::ArithmeticOverflow)?
+				.ok_or(ArithmeticError::Overflow)?
 		};
 		if before != self.vault || self.vault.redistribution_stake != target {
 			self.vault.redistribution_stake = target;

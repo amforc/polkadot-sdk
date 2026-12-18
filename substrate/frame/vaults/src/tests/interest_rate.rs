@@ -42,7 +42,7 @@ fn aggregate_interest_overflow_is_rejected_without_advancing_state() {
 
 		assert_eq!(
 			crate::Pallet::<Test>::accrue_aggregate_interest(&mut state, Timestamp::get()),
-			Err(crate::Error::<Test>::ArithmeticOverflow.into())
+			Err(frame::arithmetic::ArithmeticError::Overflow.into())
 		);
 		assert_eq!(state, before);
 	});

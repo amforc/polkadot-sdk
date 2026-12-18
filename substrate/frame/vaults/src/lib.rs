@@ -687,8 +687,6 @@ pub mod pallet {
 		///
 		/// Repay the full debt before closing it.
 		DebtOutstanding,
-		/// An arithmetic operation overflowed.
-		ArithmeticOverflow,
 		/// An emergency administrator tried to increase risk.
 		DefensiveActionNotDefensive,
 		/// A liquidation supplied invalid debt or collateral amounts.
@@ -865,7 +863,7 @@ pub mod pallet {
 			for owner in in_front.by_ref().take(max_steps.saturated_into()) {
 				let debt =
 					Self::projected_vault_debt(&collateral_id, &stable_id, &owner, &accrued, now)?;
-				total.ensure_add_assign(debt).map_err(|_| Error::<T>::ArithmeticOverflow)?;
+				total.ensure_add_assign(debt)?;
 			}
 			Ok((total, in_front.next().is_some()))
 		}

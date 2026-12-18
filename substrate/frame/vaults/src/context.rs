@@ -14,6 +14,7 @@ use crate::{
 	utility_impls::{BranchContribution, Issuance},
 };
 use frame::{
+	arithmetic::ArithmeticError,
 	prelude::*,
 	traits::{
 		fungibles::{Inspect as FungiblesInspect, MutateHold as FungiblesMutateHold},
@@ -278,11 +279,7 @@ impl<T: Config> Context<T> {
 		)?;
 		self.ensure_global_ceiling()?;
 		self.ensure_above_icr(&vault.position())?;
-		self.branch
-			.state
-			.total_collateral
-			.ensure_add_assign(initial_collateral)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+		self.branch.state.total_collateral.ensure_add_assign(initial_collateral)?;
 		// The vault is announced before its fee, so a reader of the events never sees a charge
 		// against a vault it does not know yet.
 		Pallet::<T>::deposit_event(Event::VaultOpened {
@@ -323,7 +320,7 @@ impl<T: Config> Context<T> {
 			.debt
 			.principal
 			.checked_add(&amount)
-			.ok_or(Error::<T>::ArithmeticOverflow)?;
+			.ok_or(ArithmeticError::Overflow)?;
 		ensure!(
 			principal_after <= self.branch.config.debt_ceiling,
 			Error::<T>::DebtCeilingExceeded
@@ -337,11 +334,8 @@ impl<T: Config> Context<T> {
 		amount: BalanceOf<T>,
 		new_rate: FixedU128,
 	) -> Result<BalanceOf<T>, DispatchError> {
-		let vault_principal_after = vault
-			.debt
-			.principal
-			.checked_add(&amount)
-			.ok_or(Error::<T>::ArithmeticOverflow)?;
+		let vault_principal_after =
+			vault.debt.principal.checked_add(&amount).ok_or(ArithmeticError::Overflow)?;
 		self.ensure_borrow_limits(vault_principal_after, amount, new_rate)?;
 		let upfront_fee = self.apply_borrow_transition(vault, amount, new_rate)?;
 		self.ensure_global_ceiling()?;
@@ -372,9 +366,7 @@ impl<T: Config> Context<T> {
 		let status = Pallet::<T>::vault_status_of(&self.collateral_id, &self.stable_id, owner);
 		let (pending, interest_to_mint) =
 			Pallet::<T>::apply_vault_touch(&mut self.branch.state, &mut vault, status, self.now)?;
-		self.pending_interest_mint
-			.ensure_add_assign(interest_to_mint)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+		self.pending_interest_mint.ensure_add_assign(interest_to_mint)?;
 		// Rounding the vault's interest up can add a unit the aggregate did not project. That unit
 		// is the protocol's, so the baseline takes it and the operation answers only for its own
 		// change.
@@ -567,18 +559,8 @@ impl<T: Config> VaultOp<T> {
 	pub(crate) fn add_collateral(&mut self, amount: BalanceOf<T>) -> DispatchResult {
 		ensure!(!self.status.is_dormant(), Error::<T>::InvalidVaultStatus);
 		let before = self.vault.clone();
-		let vault_collateral = self
-			.vault
-			.collateral
-			.ensure_add(amount)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
-		let branch_collateral = self
-			.ctx
-			.branch
-			.state
-			.total_collateral
-			.ensure_add(amount)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+		let vault_collateral = self.vault.collateral.ensure_add(amount)?;
+		let branch_collateral = self.ctx.branch.state.total_collateral.ensure_add(amount)?;
 		self.vault.collateral = vault_collateral;
 		self.ctx.branch.state.total_collateral = branch_collateral;
 		self.sync_stake_from(before)?;
@@ -593,13 +575,7 @@ impl<T: Config> VaultOp<T> {
 			.collateral
 			.ensure_sub(amount)
 			.map_err(|_| Error::<T>::InsufficientCollateral)?;
-		let branch_collateral = self
-			.ctx
-			.branch
-			.state
-			.total_collateral
-			.ensure_sub(amount)
-			.map_err(|_| Error::<T>::ArithmeticOverflow)?;
+		let branch_collateral = self.ctx.branch.state.total_collateral.ensure_sub(amount)?;
 		self.vault.collateral = vault_collateral;
 		self.ctx.branch.state.total_collateral = branch_collateral;
 		self.sync_stake_from(before)?;
