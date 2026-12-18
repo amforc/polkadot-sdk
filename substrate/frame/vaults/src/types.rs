@@ -253,22 +253,33 @@ struct VaultContribution<Balance> {
 	stake: Balance,
 	stake_accrual_rate: U256,
 	eligible_collateral: Balance,
+	zero_stake: ZeroStakeDebt<Balance>,
 }
 
-impl<Balance: FixedPointOperand + Default> VaultContribution<Balance> {
+impl<Balance: FixedPointOperand + Default + CheckedAdd> VaultContribution<Balance> {
 	fn of(vault: Option<&Vault<Balance>>) -> Result<Self, ArithmeticError> {
 		let Some(vault) = vault else { return Ok(Self::default()) };
+		let accrual_rate = math::accrual_rate(vault.debt.principal, vault.annual_rate);
+		let staked = !vault.redistribution_stake.is_zero();
+		let zero_stake = if staked {
+			ZeroStakeDebt::default()
+		} else {
+			ZeroStakeDebt {
+				debt: vault.debt.principal.ensure_add(vault.debt.interest)?,
+				accrual_rate,
+				accrual_offset: math::interest_numerator(accrual_rate, vault.last_interest_time)
+					.and_then(|clock| clock.checked_add(U256::from(vault.interest_prepaid)))
+					.ok_or(ArithmeticError::Overflow)?,
+			}
+		};
 		Ok(Self {
 			principal: vault.debt.principal,
 			interest: vault.debt.interest,
-			accrual_rate: math::accrual_rate(vault.debt.principal, vault.annual_rate),
+			accrual_rate,
 			stake: vault.redistribution_stake,
 			stake_accrual_rate: math::accrual_rate(vault.redistribution_stake, vault.annual_rate),
-			eligible_collateral: if vault.redistribution_stake.is_zero() {
-				Balance::zero()
-			} else {
-				vault.collateral
-			},
+			eligible_collateral: if staked { vault.collateral } else { Balance::zero() },
+			zero_stake,
 		})
 	}
 }
@@ -593,6 +604,42 @@ pub struct RedistributionStakeTotals<Balance> {
 	pub snapshot_collateral: Balance,
 }
 
+/// Debt of the rows that hold no redistribution stake.
+///
+/// A liquidation subtracts it from the branch debt to price its recipients without walking the
+/// recovery queue. It covers every zero-stake row, not only recovery members: a collateral-free
+/// row outside the queue cannot absorb a share either. Pending redistribution belongs entirely
+/// to positive stake. Time is the branch interest clock, so a freeze needs no adjustment.
+#[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, Default, PartialEq, Eq, Debug)]
+pub struct ZeroStakeDebt<Balance> {
+	/// Recorded principal and interest, `Σ debt`.
+	pub debt: Balance,
+	/// `Σ principal · rate-inner`.
+	pub accrual_rate: U256,
+	/// `Σ (accrual rate · last interest time + interest prepaid)`: what the rows' own clocks and
+	/// prepaid excess take off `accrual_rate · time`.
+	pub accrual_offset: U256,
+}
+
+impl<Balance: FixedPointOperand + CheckedAdd + CheckedSub> ZeroStakeDebt<Balance> {
+	/// Returns the totals with one row's contribution moved from `old` to `new`.
+	fn shifted(&self, old: &Self, new: &Self) -> Result<Self, ArithmeticError> {
+		Ok(Self {
+			debt: shifted(self.debt, old.debt, new.debt)?,
+			accrual_rate: shifted(self.accrual_rate, old.accrual_rate, new.accrual_rate)?,
+			accrual_offset: shifted(self.accrual_offset, old.accrual_offset, new.accrual_offset)?,
+		})
+	}
+
+	/// Debt at branch interest time, in interest numerator units. Subtract prepaid
+	/// interest from the entire position, even when it exceeds new accrual.
+	pub(crate) fn debt_numerator(&self, time: Millis) -> Option<U256> {
+		math::debt_numerator(self.debt)
+			.checked_add(math::interest_numerator(self.accrual_rate, time)?)?
+			.checked_sub(self.accrual_offset)
+	}
+}
+
 /// Accounting state for one branch.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug)]
 pub struct BranchState<AccountId, Balance> {
@@ -600,6 +647,8 @@ pub struct BranchState<AccountId, Balance> {
 	pub total_collateral: Balance,
 	/// Branch debt totals.
 	pub debt: BranchDebt<Balance>,
+	/// Debt of rows with no eligible stake.
+	pub zero_stake: ZeroStakeDebt<Balance>,
 	/// Branch redistribution stake totals.
 	pub stakes: RedistributionStakeTotals<Balance>,
 	/// Current lazy redistribution totals.
@@ -624,6 +673,7 @@ impl<AccountId, Balance: Default + Zero> BranchState<AccountId, Balance> {
 		Self {
 			total_collateral: Balance::zero(),
 			debt: BranchDebt::default(),
+			zero_stake: ZeroStakeDebt::default(),
 			stakes: RedistributionStakeTotals::default(),
 			redistribution: RedistributionAccumulators::default(),
 			pending_redistribution_collateral: Balance::zero(),
@@ -718,6 +768,8 @@ impl<
 			before.eligible_collateral,
 			after.eligible_collateral,
 		)?;
+		let zero_stake = self.zero_stake.shifted(&before.zero_stake, &after.zero_stake)?;
+		self.zero_stake = zero_stake;
 		self.debt.principal = principal;
 		self.debt.attributed_interest = attributed_interest;
 		self.debt.accrual_rate = accrual_rate;

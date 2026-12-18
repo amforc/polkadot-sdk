@@ -664,3 +664,24 @@ fn full_settlement_of_a_final_recovery_vault_closes_it() {
 		}));
 	});
 }
+
+// `try_state` rebuilds the zero-stake totals from recovery members and other collateral-free
+// rows, so a total that drifts from its rows is caught wherever the drift came from.
+#[test]
+fn try_state_rejects_zero_stake_totals_that_drift_from_their_rows() {
+	ExtBuilder::default().branch(DOT, STABLE).build_and_execute(|| {
+		// given
+		enter_recovery(1, percent(5));
+
+		hypothetically!({
+			// when
+			mutate_branch_state(DOT, STABLE, |state| state.zero_stake.debt += 1);
+
+			// then
+			assert_eq!(
+				crate::try_state::do_try_state::<Test>(),
+				Err("zero-stake totals != Σ zero-stake rows".into())
+			);
+		});
+	});
+}
