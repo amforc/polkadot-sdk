@@ -219,16 +219,6 @@ fn check_branch_identities<T: Config>(
 		state.debt.last_interest_time <= tau,
 		"branch last_interest_time ahead of interest_time(now)"
 	);
-	ensure!(
-		state.debt.interest_minted_ahead.is_zero() ||
-			state.debt.pending_interest_attribution.is_zero(),
-		"interest both minted ahead and pending attribution"
-	);
-	ensure!(
-		state.debt.aggregate_interest_remainder < math::INTEREST_DENOMINATOR,
-		"aggregate interest remainder is not normalized"
-	);
-
 	let mut sum_stake = BalanceOf::<T>::zero();
 	let mut sum_market_collateral = BalanceOf::<T>::zero();
 	let mut sum_principal = BalanceOf::<T>::zero();
@@ -365,12 +355,9 @@ fn check_branch_identities<T: Config>(
 		"stake accrual rate != exact Σ rate · stake"
 	);
 	ensure!(state.debt.principal == sum_principal, "branch principal != Σ vault principal");
-	let issued_interest = sum_interest
-		.checked_add(&state.debt.pending_interest_attribution)
-		.ok_or("issued interest sum overflow")?;
 	ensure!(
-		state.debt.minted_interest == issued_interest,
-		"minted interest != Σ vault interest + pending attribution"
+		state.debt.attributed_interest == sum_interest,
+		"attributed interest != Σ vault interest"
 	);
 	let expected_accrual_rate = sum_accrual_rate
 		.checked_add(state.debt.pending_redistribution_accrual_rate)

@@ -346,6 +346,47 @@ impl<Balance: AtLeast32BitUnsigned + Copy> BranchConfig<Balance> {
 	}
 }
 
+/// Exact interest a branch accrued, net of the interest its vaults store, over
+/// `math::INTEREST_DENOMINATOR`.
+#[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnattributedInterest {
+	/// Interest the branch accrued that no vault stores yet.
+	Accrued(U256),
+	/// Interest vaults store ahead of the branch, as their charges round up. Never zero.
+	Advanced(U256),
+}
+
+impl Default for UnattributedInterest {
+	fn default() -> Self {
+		Self::Accrued(U256::zero())
+	}
+}
+
+impl UnattributedInterest {
+	/// Returns the signed value plus `add` minus `sub`, or `None` on overflow.
+	pub(crate) fn checked_add_sub(self, add: U256, sub: U256) -> Option<Self> {
+		let (accrued, advanced) = match self {
+			Self::Accrued(amount) => (amount.checked_add(add)?, sub),
+			Self::Advanced(amount) => (add, amount.checked_add(sub)?),
+		};
+		let variant = if accrued >= advanced { Self::Accrued } else { Self::Advanced };
+		Some(variant(accrued.abs_diff(advanced)))
+	}
+
+	/// Returns the accrued amount, which is zero while vaults run ahead.
+	pub(crate) fn accrued(self) -> U256 {
+		let Self::Accrued(amount) = self else { return U256::zero() };
+		amount
+	}
+
+	/// Returns the value modulo one whole unit: the fraction the next accrual builds on.
+	pub(crate) fn remainder(self) -> u128 {
+		let unit = U256::from(math::INTEREST_DENOMINATOR);
+		let Self::Advanced(amount) = self else { return (self.accrued() % unit).low_u128() };
+		((unit - amount % unit) % unit).low_u128()
+	}
+}
+
 /// Debt totals for one branch.
 #[derive(Encode, Decode, MaxEncodedLen, TypeInfo, Clone, PartialEq, Eq, Debug, Default)]
 pub struct BranchDebt<Balance> {
@@ -353,76 +394,61 @@ pub struct BranchDebt<Balance> {
 	pub principal: Balance,
 	/// Liquidated principal assigned through the per-stake accumulator but not yet materialized.
 	pub pending_redistribution_principal: Balance,
-	/// Interest and fees minted by the branch and not yet repaid.
-	pub minted_interest: Balance,
-	/// Minted aggregate interest not yet attributed to vault debt.
-	///
-	/// This is a subset of [`Self::minted_interest`], not an additional debt term.
-	pub pending_interest_attribution: Balance,
-	/// Interest vaults were charged, and the branch minted, before its aggregate accrued it.
-	pub interest_minted_ahead: Balance,
+	/// Interest and fees stored across all vaults.
+	pub attributed_interest: Balance,
+	/// Interest the branch accrued and no vault stores yet, or that vaults store ahead of it.
+	pub unattributed_interest: UnattributedInterest,
 	/// Exact accrual rate of the branch's principal, `Σ principal · rate-inner`.
 	pub accrual_rate: U256,
 	/// Pending redistribution's subset of [`Self::accrual_rate`].
 	pub pending_redistribution_accrual_rate: U256,
 	/// Branch interest time of the last aggregate interest update.
 	pub last_interest_time: Millis,
-	/// Aggregate interest below one unit carried across refreshes, over
-	/// `math::INTEREST_DENOMINATOR`.
-	pub aggregate_interest_remainder: u128,
 }
 
 impl<Balance: FixedPointOperand + Saturating> BranchDebt<Balance> {
+	/// Returns the interest and fees minted by the branch and not yet repaid.
+	pub fn interest(&self) -> Balance {
+		self.attributed_interest.saturating_add(self.pending_interest_attribution())
+	}
+
+	/// Returns the minted aggregate interest not yet attributed to vault debt.
+	pub fn pending_interest_attribution(&self) -> Balance {
+		let units = math::split_interest(self.unattributed_interest.accrued());
+		units.map_or_else(Balance::max_value, |(units, _)| units)
+	}
+
 	/// Returns all debt owed by the branch.
 	pub fn outstanding(&self) -> Balance {
 		self.principal
 			.saturating_add(self.pending_redistribution_principal)
-			.saturating_add(self.minted_interest)
+			.saturating_add(self.interest())
 	}
-}
 
-impl<Balance: Zero> BranchDebt<Balance> {
 	/// Returns whether all attributed interest state is zero.
 	pub(crate) fn interest_ledger_settled(&self) -> bool {
-		self.pending_interest_attribution.is_zero() &&
+		self.pending_interest_attribution().is_zero() &&
 			self.accrual_rate.is_zero() &&
 			self.pending_redistribution_accrual_rate.is_zero()
 	}
 }
 
-impl<Balance: FixedPointOperand + Ord + Saturating + CheckedAdd + CheckedSub> BranchDebt<Balance> {
-	/// Attributes vault interest and returns the part that requires new issuance.
-	///
-	/// The uncovered part runs ahead of the aggregate, which [`Self::accrue_aggregate`] offsets.
-	/// This preserves `minted_interest == Σ vault interest + pending_interest_attribution`.
-	pub(crate) fn attribute_interest(&mut self, amount: Balance) -> Option<Balance> {
-		let covered = amount.min(self.pending_interest_attribution);
-		let uncovered = amount.saturating_sub(covered);
-		let pending_interest_attribution =
-			self.pending_interest_attribution.checked_sub(&covered)?;
-		let interest_minted_ahead = self.interest_minted_ahead.checked_add(&uncovered)?;
-		let minted_interest = self.minted_interest.checked_add(&uncovered)?;
-		self.pending_interest_attribution = pending_interest_attribution;
-		self.interest_minted_ahead = interest_minted_ahead;
-		self.minted_interest = minted_interest;
-		Some(uncovered)
-	}
-
-	/// Records aggregate interest and returns the part that requires new issuance.
-	///
-	/// Interest vaults were already charged ahead is not minted again. This preserves the same
-	/// identity as [`Self::attribute_interest`].
-	pub(crate) fn accrue_aggregate(&mut self, amount: Balance) -> Option<Balance> {
-		let charged = amount.min(self.interest_minted_ahead);
-		let uncharged = amount.saturating_sub(charged);
-		let interest_minted_ahead = self.interest_minted_ahead.checked_sub(&charged)?;
-		let pending_interest_attribution =
-			self.pending_interest_attribution.checked_add(&uncharged)?;
-		let minted_interest = self.minted_interest.checked_add(&uncharged)?;
-		self.interest_minted_ahead = interest_minted_ahead;
-		self.pending_interest_attribution = pending_interest_attribution;
-		self.minted_interest = minted_interest;
-		Some(uncharged)
+impl<Balance: FixedPointOperand + Saturating + CheckedAdd + CheckedSub> BranchDebt<Balance> {
+	/// Records interest the branch `accrued` and a vault was `charged`, which row replacement
+	/// then stores. Returns the units to issue: each side first offsets what the other is ahead by.
+	pub(crate) fn record_interest(&mut self, accrued: U256, charged: Balance) -> Option<Balance> {
+		// Touches within one block and charges covered by prepaid interest move nothing.
+		if accrued.is_zero() && charged.is_zero() {
+			return Some(Zero::zero());
+		}
+		let next = self
+			.unattributed_interest
+			.checked_add_sub(accrued, math::debt_numerator(charged))?;
+		let (units, _) = math::split_interest::<Balance>(next.accrued())?;
+		let issued = self.attributed_interest.checked_add(&charged)?.checked_add(&units)?;
+		let new_interest = issued.checked_sub(&self.interest())?;
+		self.unattributed_interest = next;
+		Some(new_interest)
 	}
 }
 
@@ -564,7 +590,8 @@ impl<
 		let before = VaultContribution::of(before)?;
 		let after = VaultContribution::of(after)?;
 		let principal = shifted(self.debt.principal, before.principal, after.principal)?;
-		let minted_interest = shifted(self.debt.minted_interest, before.interest, after.interest)?;
+		let attributed_interest =
+			shifted(self.debt.attributed_interest, before.interest, after.interest)?;
 		let accrual_rate =
 			shifted(self.debt.accrual_rate, before.accrual_rate, after.accrual_rate)?;
 		let stake = shifted(self.stakes.total, before.stake, after.stake)?;
@@ -576,7 +603,7 @@ impl<
 			after.eligible_collateral,
 		)?;
 		self.debt.principal = principal;
-		self.debt.minted_interest = minted_interest;
+		self.debt.attributed_interest = attributed_interest;
 		self.debt.accrual_rate = accrual_rate;
 		self.stakes.total = stake;
 		self.stakes.accrual_rate = stake_accrual_rate;
@@ -710,8 +737,7 @@ impl<
 	pub(crate) fn is_removable(&self) -> bool {
 		self.debt.outstanding().is_zero() &&
 			self.debt.interest_ledger_settled() &&
-			self.debt.aggregate_interest_remainder == 0 &&
-			self.debt.interest_minted_ahead.is_zero() &&
+			self.debt.unattributed_interest == UnattributedInterest::default() &&
 			self.stakes.total.is_zero() &&
 			self.pending_redistribution_collateral.is_zero() &&
 			self.total_collateral.is_zero()

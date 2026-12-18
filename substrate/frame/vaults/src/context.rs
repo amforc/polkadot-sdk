@@ -130,6 +130,15 @@ impl<T: Config> Context<T> {
 		self.price.defensive_ok_or(DispatchError::Corruption)
 	}
 
+	/// A departing borrower can no longer use prepaid interest against future charges, so the
+	/// branch accrues that fraction.
+	fn realize_prepaid(&mut self, prepaid: u128) -> DispatchResult {
+		let mint = self.branch.state.debt.record_interest(prepaid.into(), Zero::zero());
+		let mint = mint.ok_or(ArithmeticError::Overflow)?;
+		self.pending_interest_mint.ensure_add_assign(mint)?;
+		Ok(())
+	}
+
 	/// The branch as this operation hands it to the Stability Pool.
 	///
 	/// The mode comes from the loaded state and the cached price, so the pool needs no branch,
@@ -710,6 +719,7 @@ impl<T: Config> VaultOp<T> {
 		debug_assert_eq!(payment.total(), amount);
 		if self.vault.debt.total().is_zero() {
 			self.vault.interest_prepaid = 0;
+			self.ctx.realize_prepaid(before.interest_prepaid)?;
 		}
 		self.ctx.branch.state.replace_vault(Some(&before), Some(&self.vault))?;
 		Ok(payment)

@@ -330,7 +330,7 @@ fn redistributed_principal_accrues_interest_from_liquidation_moment() {
 		assert_eq!(redistributed, 526);
 		let v_at_record = vault(DOT, STABLE, 2);
 		assert_eq!(v_at_record.debt.principal, v_pre.debt.principal);
-		let minted_pre = market_state(DOT, STABLE).debt.minted_interest;
+		let minted_pre = market_state(DOT, STABLE).debt.interest();
 
 		// Own principal accrues for three years; absorbed principal accrues for two.
 		advance_time(2 * ONE_YEAR_MS);
@@ -339,7 +339,7 @@ fn redistributed_principal_accrues_interest_from_liquidation_moment() {
 				&STABLE,
 			);
 
-		assert_eq!(market_state(DOT, STABLE).debt.minted_interest, minted_pre);
+		assert_eq!(market_state(DOT, STABLE).debt.interest(), minted_pre);
 		assert_ok!(poke(9, DOT, STABLE, 2));
 		let v_post = vault(DOT, STABLE, 2);
 		assert_eq!(v_post.debt.principal, v_at_record.debt.principal + 526);
@@ -347,8 +347,8 @@ fn redistributed_principal_accrues_interest_from_liquidation_moment() {
 		assert_eq!(v_post.debt.interest - v_at_record.debt.interest, 1_726);
 		let state = market_state(DOT, STABLE);
 		// The liquidation already issued vault 2's first-year 400 into the aggregate.
-		assert_eq!(state.debt.minted_interest - minted_pre, 1_326);
-		assert_eq!(state.debt.pending_interest_attribution, 0);
+		assert_eq!(state.debt.interest() - minted_pre, 1_326);
+		assert_eq!(state.debt.pending_interest_attribution(), 0);
 		assert_eq!(projected, state.debt.outstanding());
 	});
 }
@@ -425,4 +425,26 @@ fn branch_debt_projection_is_refresh_cadence_independent() {
 	let untouched = run(0);
 	assert_eq!(untouched, 1_420);
 	assert_eq!(run(9), untouched);
+}
+
+#[test]
+fn full_offset_realizes_the_removed_sources_advance() {
+	ExtBuilder::default()
+		.branch_with(
+			DOT,
+			STABLE,
+			crate::BranchConfig { upfront_fee_period: 0, ..default_branch_config() },
+		)
+		.build_and_execute(|| {
+			for owner in [1, 2] {
+				assert_ok!(open(owner, DOT, STABLE, 1_000, 1_000, percent(5)));
+			}
+			advance_time(1);
+			set_price(DOT, percent(100));
+			assert_ok!(liquidate(DOT, STABLE, 1));
+			assert!(!vault_exists(DOT, STABLE, 1));
+			let debt = market_state(DOT, STABLE).debt;
+			assert!(matches!(debt.unattributed_interest, crate::UnattributedInterest::Accrued(_)));
+			assert_eq!(debt.unattributed_interest.remainder(), 1_000 * percent(5).into_inner());
+		});
 }

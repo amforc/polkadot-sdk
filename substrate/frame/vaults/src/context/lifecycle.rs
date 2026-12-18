@@ -168,6 +168,7 @@ impl<T: Config> VaultOp<T> {
 	/// `collateral_out` is the collateral that leaves the branch with the vault.
 	fn detach(&mut self, collateral_out: BalanceOf<T>) -> DispatchResult {
 		self.leave_position()?;
+		self.ctx.realize_prepaid(self.vault.interest_prepaid)?;
 		self.ctx.branch.state.replace_vault(Some(&self.vault), None)?;
 		self.ctx.branch.state.total_collateral.ensure_sub_assign(collateral_out)?;
 		Ok(())
@@ -221,18 +222,11 @@ impl<T: Config> VaultOp<T> {
 		self.detach(collateral)?;
 		let branch_empties = self.ctx.branch.state.is_empty_of_liability();
 		if branch_empties {
-			ensure!(
-				self.ctx.branch.state.debt.minted_interest.is_zero(),
-				DispatchError::Corruption
-			);
-			ensure!(
-				self.ctx.branch.state.debt.interest_ledger_settled(),
-				DispatchError::Corruption
-			);
-			// Neither the aggregate remainder nor interest charged ahead of it has a liability
-			// owner once the branch is empty.
-			self.ctx.branch.state.debt.aggregate_interest_remainder = 0;
-			self.ctx.branch.state.debt.interest_minted_ahead = Zero::zero();
+			let debt = &mut self.ctx.branch.state.debt;
+			ensure!(debt.attributed_interest.is_zero(), DispatchError::Corruption);
+			ensure!(debt.interest_ledger_settled(), DispatchError::Corruption);
+			// An empty branch has no owner for a fraction of a unit or for charges ahead of it.
+			debt.unattributed_interest = Default::default();
 		}
 		if !collateral.is_zero() {
 			self.release_collateral(recipient, collateral)?;

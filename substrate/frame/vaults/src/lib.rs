@@ -55,7 +55,7 @@ pub use types::{
 	BoundViolation, BranchConfig, BranchConfigDefect, BranchConfigUpdate, BranchDebt, BranchMode,
 	BranchState, DebtBreakdown, DebtCollateral, FrozenReason, FrozenState, LiquidationSettlement,
 	LiquidationSnapshot, RedistributionAccumulators, RedistributionStakeTotals,
-	StablecoinDebtState, Vault, VaultListId, VaultRecord, VaultStatus,
+	StablecoinDebtState, UnattributedInterest, Vault, VaultListId, VaultRecord, VaultStatus,
 };
 pub use weights::WeightInfo;
 

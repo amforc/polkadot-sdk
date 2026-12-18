@@ -134,7 +134,7 @@ fn redemption_zeroing_final_recovery_vault_makes_it_dormant() {
 		assert_eq!(vault.debt.total(), 0);
 		assert_eq!(vault.collateral, 950);
 		assert_eq!(vault.redistribution_stake, 950);
-		assert_eq!(market_state(DOT, STABLE).debt.minted_interest, 0);
+		assert_eq!(market_state(DOT, STABLE).debt.interest(), 0);
 	});
 }
 

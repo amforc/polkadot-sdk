@@ -423,12 +423,12 @@ fn governance_freeze_pins_interest_across_refresh_and_poke() {
 
 		let after = market_state(DOT, STABLE);
 		assert!(after.frozen_reason().is_some());
-		assert_eq!(after.debt.minted_interest, before.debt.minted_interest, "no mint while frozen");
+		assert_eq!(after.debt.interest(), before.debt.interest(), "no mint while frozen");
 
 		assert_ok!(poke(9, DOT, STABLE, 1));
 
 		let after = market_state(DOT, STABLE);
-		assert_eq!(after.debt.minted_interest, before.debt.minted_interest, "no mint while frozen");
+		assert_eq!(after.debt.interest(), before.debt.interest(), "no mint while frozen");
 		assert_eq!(
 			after.debt.last_interest_time, before.debt.last_interest_time,
 			"interest clock pinned across the frozen window"
@@ -484,7 +484,8 @@ fn clearing_a_governance_freeze_without_a_price_leaves_an_oracle_freeze() {
 		let after = market_state(DOT, STABLE);
 		assert!(after.frozen_reason().is_none());
 		assert_eq!(
-			after.debt.minted_interest, before.debt.minted_interest,
+			after.debt.interest(),
+			before.debt.interest(),
 			"neither day of the frozen window is charged"
 		);
 	});

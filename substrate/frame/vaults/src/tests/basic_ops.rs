@@ -1,6 +1,8 @@
 use crate::{
+	math::INTEREST_DENOMINATOR as UNIT,
 	mock::*,
 	tests::{assert_event, percent, vault_events, vault_status, ONE_DAY_MS, ONE_YEAR_MS},
+	UnattributedInterest::Accrued,
 };
 use pallet_linked_list::SortedListInterface;
 
@@ -261,9 +263,9 @@ fn liability_free_market_closes_husks_without_ratio_math() {
 		let state = market_state(DOT, STABLE);
 		assert_eq!(state.debt.principal, 0);
 		assert_eq!(state.stakes.total, 0);
-		assert_eq!(state.debt.minted_interest, 0);
-		assert_eq!(state.debt.pending_interest_attribution, 0);
-		assert_eq!(state.debt.aggregate_interest_remainder, 0);
+		assert_eq!(state.debt.interest(), 0);
+		assert_eq!(state.debt.pending_interest_attribution(), 0);
+		assert_eq!(state.debt.unattributed_interest.remainder(), 0);
 	});
 }
 
@@ -329,15 +331,15 @@ fn aggregate_accrual_does_not_remint_prepaid_interest() {
 
 		assert_eq!(vault(DOT, STABLE, 1).debt.total(), opened + 1, "the prepaid half covers it");
 		let state = market_state(DOT, STABLE);
-		assert_eq!(state.debt.pending_interest_attribution, 0, "no second mint");
-		assert_eq!(state.debt.minted_interest, vault(DOT, STABLE, 1).debt.interest);
+		assert_eq!(state.debt.pending_interest_attribution(), 0, "no second mint");
+		assert_eq!(state.debt.interest(), vault(DOT, STABLE, 1).debt.interest);
 
 		assert_ok!(repay(1, DOT, STABLE, 1, None));
 		assert_ok!(close_vault(1, DOT, STABLE, None));
 
 		let state = market_state(DOT, STABLE);
-		assert_eq!(state.debt.minted_interest, 0);
-		assert_eq!(state.debt.pending_interest_attribution, 0);
+		assert_eq!(state.debt.interest(), 0);
+		assert_eq!(state.debt.pending_interest_attribution(), 0);
 		assert!(state.is_removable());
 	});
 }
@@ -350,14 +352,14 @@ fn branch_refresh_issues_sub_unit_rates_without_vault_touches() {
 	ExtBuilder::default().branch(DOT, STABLE).build_and_execute(|| {
 		assert_ok!(open(1, DOT, STABLE, 1_000, 500, FixedU128::from_rational(1, 1_000)));
 		assert_ok!(open(2, DOT, STABLE, 1_000, 500, FixedU128::from_rational(1, 1_000)));
-		let minted_before = market_state(DOT, STABLE).debt.minted_interest;
+		let minted_before = market_state(DOT, STABLE).debt.interest();
 
 		advance_time(ONE_YEAR_MS);
 		assert_ok!(refresh_branch(9, DOT, STABLE));
 
 		let state = market_state(DOT, STABLE);
-		assert_eq!(state.debt.minted_interest - minted_before, 1);
-		assert_eq!(state.debt.pending_interest_attribution, 1);
+		assert_eq!(state.debt.interest() - minted_before, 1);
+		assert_eq!(state.debt.pending_interest_attribution(), 1);
 	});
 }
 
@@ -372,14 +374,14 @@ fn liability_free_close_fails_closed_on_unattributed_liability() {
 		// Isolate each residue so that each guard has independent coverage.
 
 		// Minted interest prevents branch removal.
-		mutate_branch_state(DOT, STABLE, |state| state.debt.minted_interest = 1);
+		mutate_branch_state(DOT, STABLE, |state| state.debt.attributed_interest = 1);
 		assert_noop!(close_vault(1, DOT, STABLE, None), DispatchError::Corruption);
-		mutate_branch_state(DOT, STABLE, |state| state.debt.minted_interest = 0);
+		mutate_branch_state(DOT, STABLE, |state| state.debt.attributed_interest = 0);
 
 		// Unattributed issuance prevents branch removal independently.
-		mutate_branch_state(DOT, STABLE, |state| state.debt.pending_interest_attribution = 1);
+		mutate_branch_state(DOT, STABLE, |s| s.debt.unattributed_interest = Accrued(UNIT.into()));
 		assert_noop!(close_vault(1, DOT, STABLE, None), DispatchError::Corruption);
-		mutate_branch_state(DOT, STABLE, |state| state.debt.pending_interest_attribution = 0);
+		mutate_branch_state(DOT, STABLE, |s| s.debt.unattributed_interest = Accrued(0.into()));
 
 		assert_ok!(close_vault(1, DOT, STABLE, None));
 	});
@@ -429,9 +431,9 @@ fn full_repayments_empty_the_interest_ledger_in_either_order() {
 
 			// The branch persists after its vaults close.
 			let state = market_state(DOT, STABLE);
-			assert_eq!(state.debt.minted_interest, 0);
-			assert_eq!(state.debt.pending_interest_attribution, 0);
-			assert_eq!(state.debt.aggregate_interest_remainder, 0);
+			assert_eq!(state.debt.interest(), 0);
+			assert_eq!(state.debt.pending_interest_attribution(), 0);
+			assert_eq!(state.debt.unattributed_interest.remainder(), 0);
 			assert!(state.is_removable());
 			check_invariants();
 			total_stable(STABLE)

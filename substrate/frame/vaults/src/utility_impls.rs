@@ -159,17 +159,18 @@ impl<T: Config> Pallet<T> {
 		now: Millis,
 	) -> Result<AppliedTouch<BalanceOf<T>>, DispatchError> {
 		debug_assert_eq!(state.debt.last_interest_time, state.interest_time(now));
+		let accounted_before = vault.clone();
 		let pending = Self::pending_touch_for(vault, state, now)?;
 		let interest_to_mint = state
 			.debt
-			.attribute_interest(pending.interest)
+			.record_interest(U256::zero(), pending.interest)
 			.ok_or(ArithmeticError::Overflow)?;
 
 		if !pending.interest.is_zero() {
 			vault.debt.interest.ensure_add_assign(pending.interest)?;
 		}
 		vault.interest_prepaid = pending.interest_prepaid;
-		let accounted_before = vault.clone();
+
 		if !pending.redistribution.debt.is_zero() ||
 			!pending.redistribution.collateral.is_zero() ||
 			!pending.accrual_rate.is_zero()
@@ -330,7 +331,7 @@ impl<T: Config> Pallet<T> {
 		let elapsed = tau.saturating_sub(state.debt.last_interest_time);
 		math::interest_numerator(state.debt.accrual_rate, elapsed)
 			.and_then(|window| {
-				window.checked_add(U256::from(state.debt.aggregate_interest_remainder))
+				window.checked_add(U256::from(state.debt.unattributed_interest.remainder()))
 			})
 			.ok_or_else(|| ArithmeticError::Overflow.into())
 	}
@@ -538,19 +539,22 @@ impl<T: Config> Pallet<T> {
 		Ok(level)
 	}
 
-	/// Fully-accrued total branch debt (the TCR numerator): principal + minted
-	/// interest plus the rounded-up pending numerator, less the part of it vaults were
-	/// already charged ahead.
+	/// Fully-accrued total branch debt (the TCR numerator): what vaults store or will claim, plus
+	/// the interest the branch accrued beyond it up to `now`, rounded up.
 	pub(crate) fn accrued_branch_debt(
 		state: &BranchState<T::AccountId, BalanceOf<T>>,
 		now: Millis,
 	) -> BalanceOf<T> {
-		let pending_aggregate = Self::branch_pending_interest(state, now)
-			.ok()
-			.and_then(math::interest_units_ceil)
-			.unwrap_or_else(BalanceOf::<T>::max_value)
-			.saturating_sub(state.debt.interest_minted_ahead);
-		state.debt.outstanding().saturating_add(pending_aggregate)
+		let debt = &state.debt;
+		let elapsed = state.interest_time(now).saturating_sub(debt.last_interest_time);
+		let unattributed = math::interest_numerator(debt.accrual_rate, elapsed)
+			.and_then(|window| debt.unattributed_interest.checked_add_sub(window, U256::zero()))
+			.and_then(|interest| math::interest_units_ceil(interest.accrued()))
+			.unwrap_or_else(BalanceOf::<T>::max_value);
+		debt.principal
+			.saturating_add(debt.pending_redistribution_principal)
+			.saturating_add(debt.attributed_interest)
+			.saturating_add(unattributed)
 	}
 
 	/// Compute TCR including aggregate interest accrued since the last update.
@@ -583,10 +587,9 @@ impl<T: Config> Pallet<T> {
 		if elapsed == 0 {
 			return Ok(BalanceOf::<T>::zero());
 		}
-		let (accrued, remainder) = math::split_interest(Self::branch_pending_interest(state, now)?)
+		let new_interest = math::interest_numerator(state.debt.accrual_rate, elapsed)
+			.and_then(|window| state.debt.record_interest(window, Zero::zero()))
 			.ok_or(ArithmeticError::Overflow)?;
-		let new_interest = state.debt.accrue_aggregate(accrued).ok_or(ArithmeticError::Overflow)?;
-		state.debt.aggregate_interest_remainder = remainder;
 		state.debt.last_interest_time = tau;
 		Ok(new_interest)
 	}
@@ -958,8 +961,9 @@ impl<T: Config> Pallet<T> {
 		let avg = Self::avg_rate(state);
 		let fee = math::simple_interest_ceil(fee_base, avg, config.upfront_fee_period);
 		if !fee.is_zero() {
+			let before = vault.clone();
 			vault.debt.interest.ensure_add_assign(fee)?;
-			state.debt.minted_interest.ensure_add_assign(fee)?;
+			state.replace_vault(Some(&before), Some(vault))?;
 		}
 		Ok(fee)
 	}

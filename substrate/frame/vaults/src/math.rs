@@ -35,6 +35,13 @@ pub fn accrual_rate<Balance: FixedPointOperand>(principal: Balance, rate: FixedU
 	U256::from(principal) * U256::from(rate.into_inner())
 }
 
+/// Expresses a whole balance in the same units as accrued and prepaid interest.
+/// The factors fit in 128 bits each.
+pub(crate) fn debt_numerator<Balance: FixedPointOperand>(amount: Balance) -> U256 {
+	let amount: u128 = amount.unique_saturated_into();
+	U256::from(amount) * U256::from(INTEREST_DENOMINATOR)
+}
+
 /// Returns the interest numerator an accrual rate earns over `elapsed` milliseconds.
 pub fn interest_numerator(accrual_rate: U256, elapsed: u64) -> Option<U256> {
 	accrual_rate.checked_mul(U256::from(elapsed))

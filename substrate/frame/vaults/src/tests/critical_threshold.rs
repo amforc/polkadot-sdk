@@ -114,7 +114,7 @@ fn safety_mode_allows_a_fee_free_rate_change() {
 
 // In Normal mode, a premature rate change that would push TCR below the
 // safety threshold reverts. The upfront fee bumps
-// `state.debt.minted_interest` and lowers post-TCR; if pre-TCR is
+// `state.debt.attributed_interest` and lowers post-TCR; if pre-TCR is
 // just above Safety, post-TCR can land below it.
 #[test]
 fn normal_mode_blocks_premature_rate_change_pulling_into_safety() {
@@ -122,7 +122,7 @@ fn normal_mode_blocks_premature_rate_change_pulling_into_safety() {
 		assert_ok!(open(1, DOT, STABLE, 1_000, 5_000, percent(5)));
 		// Drop price to 6.55 — TCR ≈ 1000*6.55/5005 ≈ 130.87% (just above
 		// Safety 130%). The upfront fee on a premature rate hike bumps
-		// `debt.minted_interest` enough to land post-TCR below
+		// `debt.attributed_interest` enough to land post-TCR below
 		// Safety, tripping the Normal-branch rule in `enforce_mode_rules`.
 		set_price(DOT, FixedU128::from_rational(655u128, 100u128));
 

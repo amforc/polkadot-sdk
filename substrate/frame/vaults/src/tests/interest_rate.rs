@@ -1,6 +1,8 @@
 use crate::{
+	math::INTEREST_DENOMINATOR as UNIT,
 	mock::*,
 	tests::{assert_event, percent, vault_events, vault_status, ONE_DAY_MS, ONE_YEAR_MS},
+	UnattributedInterest::Accrued,
 };
 
 fn interest_time_at(asset: AssetId, now: Moment) -> Moment {
@@ -36,7 +38,7 @@ fn aggregate_interest_overflow_is_rejected_without_advancing_state() {
 	ExtBuilder::default().branch(DOT, STABLE).build_and_execute(|| {
 		assert_ok!(open(1, DOT, STABLE, 1_000, 2_000, percent(100)));
 		let mut state = market_state(DOT, STABLE);
-		state.debt.minted_interest = Balance::MAX;
+		state.debt.attributed_interest = Balance::MAX;
 		advance_time(ONE_DAY_MS);
 		let before = state.clone();
 
@@ -368,8 +370,8 @@ fn poke_cadence_cannot_change_accrued_state() {
 			assert_eq!(vault_1.debt.interest - base1, 13_690);
 			assert_eq!(vault_2.debt.interest - base2, 13_690);
 			let state = market_state(DOT, STABLE);
-			assert_eq!(state.debt.pending_interest_attribution, 0);
-			assert_eq!(state.debt.minted_interest, vault_1.debt.interest + vault_2.debt.interest);
+			assert_eq!(state.debt.pending_interest_attribution(), 0);
+			assert_eq!(state.debt.interest(), vault_1.debt.interest + vault_2.debt.interest);
 			check_invariants();
 			(state, vault_1, vault_2)
 		})
@@ -399,7 +401,7 @@ fn refresh_branch_issues_pending_aggregate_interest() {
 
 		let expected: Balance = 1_000_000;
 		let state = market_state(DOT, STABLE);
-		assert_eq!(state.debt.minted_interest - state_pre.debt.minted_interest, expected);
+		assert_eq!(state.debt.interest() - state_pre.debt.interest(), expected);
 		// An unfrozen branch's refresh changes no mode.
 		assert_eq!(
 			vault_events(),
@@ -409,8 +411,8 @@ fn refresh_branch_issues_pending_aggregate_interest() {
 				amount: expected
 			}]
 		);
-		assert_eq!(state.debt.pending_interest_attribution, expected);
-		assert_eq!(state.debt.aggregate_interest_remainder, 0);
+		assert_eq!(state.debt.pending_interest_attribution(), expected);
+		assert_eq!(state.debt.unattributed_interest.remainder(), 0);
 		assert_eq!(state.debt.last_interest_time, state.interest_time(Timestamp::get()));
 		assert!(state.frozen_reason().is_none());
 		assert_eq!(vault(DOT, STABLE, 1), vault_1_pre, "the refresh writes no vault row");
@@ -434,9 +436,9 @@ fn refresh_branch_issues_pending_aggregate_interest() {
 		assert_ok!(poke(9, DOT, STABLE, 2));
 
 		let state = market_state(DOT, STABLE);
-		assert_eq!(state.debt.pending_interest_attribution, 0);
+		assert_eq!(state.debt.pending_interest_attribution(), 0);
 		assert_eq!(
-			state.debt.minted_interest - state_pre.debt.minted_interest,
+			state.debt.interest() - state_pre.debt.interest(),
 			expected,
 			"pokes attribute, they do not mint"
 		);
@@ -444,4 +446,100 @@ fn refresh_branch_issues_pending_aggregate_interest() {
 		assert_eq!(vault(DOT, STABLE, 2).debt.interest - vault_2_pre.debt.interest, 500_000);
 		assert_eq!(total_stable(STABLE), total, "issuance unchanged by the pokes");
 	});
+}
+
+// A vault's charge rounds up, so a poke leaves the branch a fraction of a unit ahead of its own
+// accrual. The branch projection nets that advance. The stablecoin-wide projection does not: it
+// keeps the unit the branch still has to accrue, and the two agree again once the branch has.
+#[test]
+fn stablecoin_projection_does_not_net_interest_charged_ahead() {
+	ExtBuilder::default().branch(DOT, STABLE).build_and_execute(|| {
+		let branch_debt = || {
+			crate::Pallet::<Test>::accrued_branch_debt(&market_state(DOT, STABLE), Timestamp::get())
+		};
+		let stablecoin_debt = || crate::Pallet::<Test>::accrued_stablecoin_debt(&STABLE);
+		assert_ok!(open(1, DOT, STABLE, 1_000_000, 1_000_000, percent(50)));
+		let opened = market_state(DOT, STABLE).debt.outstanding();
+
+		advance_time(1);
+		assert_ok!(poke(9, DOT, STABLE, 1));
+		assert_eq!(market_state(DOT, STABLE).debt.outstanding(), opened + 1);
+		assert_eq!(branch_debt(), opened + 1);
+		assert_eq!(stablecoin_debt(), opened + 2);
+
+		advance_time(ONE_DAY_MS);
+		assert_ok!(refresh_branch(99, DOT, STABLE));
+		assert_eq!(stablecoin_debt(), branch_debt());
+	});
+}
+
+#[test]
+fn prepaid_carry_issues_only_interest_still_owed_by_the_survivor() {
+	ExtBuilder::default()
+		.branch_with(
+			DOT,
+			STABLE,
+			crate::BranchConfig { upfront_fee_period: 0, ..default_branch_config() },
+		)
+		.build_and_execute(|| {
+			// Disable the mock pool's external burn so issuance measures gross yield.
+			SpFeeShare::set(&Permill::zero());
+			for owner in [1, 2] {
+				assert_ok!(open(owner, DOT, STABLE, 1_000, 1_000, percent(5)));
+				mint_stable(STABLE, owner, 2);
+			}
+			let issued = total_stable(STABLE);
+			// Each row accrued 1.25. The first charge consumes both aggregate units.
+			// Its forfeited 0.75 carries the branch's 0.5 into another unit of yield.
+			advance_time(ONE_YEAR_MS / 40);
+			assert_ok!(repay(1, DOT, STABLE, 1, None));
+			let debt = market_state(DOT, STABLE).debt;
+			assert_eq!(debt.pending_interest_attribution(), 1);
+			assert!(matches!(debt.unattributed_interest, Accrued(_)));
+			assert_eq!(debt.unattributed_interest.remainder(), UNIT / 4);
+			assert_eq!(total_stable(STABLE), issued + 3 - 1_002);
+			check_invariants();
+
+			assert_ok!(poke(99, DOT, STABLE, 2));
+			assert_eq!(total_stable(STABLE), issued + 4 - 1_002);
+			assert_ok!(repay(2, DOT, STABLE, 2, None));
+			assert_eq!(total_stable(STABLE), issued + 4 - 2 * 1_002);
+			assert!(matches!(market_state(DOT, STABLE).debt.unattributed_interest, Accrued(_)));
+		});
+}
+
+#[test]
+fn closed_vault_rounding_does_not_reduce_survivor_debt() {
+	ExtBuilder::default()
+		.branch_with(
+			DOT,
+			STABLE,
+			crate::BranchConfig { upfront_fee_period: 0, ..default_branch_config() },
+		)
+		.build_and_execute(|| {
+			for (owner, collateral) in [(1, 1_000), (2, 2_149), (3, 1_000), (4, 1_000), (5, 1_000)]
+			{
+				mint_collateral(DOT, owner, 5_000);
+				assert_ok!(open(owner, DOT, STABLE, collateral, 1_000, percent(5)));
+			}
+			advance_time(1);
+			for owner in 3..=5 {
+				mint_stable(STABLE, owner, 100);
+				assert_ok!(repay(owner, DOT, STABLE, owner, None));
+				assert_ok!(close_vault(owner, DOT, STABLE, None));
+			}
+			assert!(matches!(market_state(DOT, STABLE).debt.unattributed_interest, Accrued(_)));
+
+			// Both survivors owe exactly 1_050 after a year. Neither carries prepaid interest.
+			advance_time(ONE_YEAR_MS - 1);
+			set_price(DOT, percent(100));
+			for owner in [1, 2] {
+				let (row, _) = Vaults::vault_after_touch(DOT, STABLE, owner).expect("open vault");
+				assert_eq!(row.debt.total(), 1_050);
+				assert_eq!(row.interest_prepaid, 0);
+			}
+
+			let state = market_state(DOT, STABLE);
+			assert_eq!(Vaults::accrued_branch_debt(&state, Timestamp::get()), 2_100);
+		});
 }
