@@ -235,11 +235,10 @@ fn liquidation_plans_out_a_sub_ed_keeper_leg() {
 
 		assert_ok!(liquidate(998, XBT, USDX, 1, 0, 0));
 
-		assert!(!crate::pallet::Vaults::<Test>::contains_key((XBT, USDX, 1)), "vault liquidated");
+		assert!(vault_status(XBT, USDX, 1).is_final_recovery());
 		assert_eq!(collateral_balance(XBT, 998), 0, "the keeper stayed unpaid");
-		// The vault is far under water, so its whole collateral is seized; with the reward
-		// planned out, all of it reaches redistribution custody.
-		assert_eq!(held(XBT, custody) - custody_before, 1_000 * XBT_UNIT);
+		assert_eq!(held(XBT, custody), custody_before);
+		assert_eq!(held(XBT, 1), 1_000 * XBT_UNIT);
 	});
 }
 
@@ -293,14 +292,15 @@ fn liquidation_drops_a_jit_share_the_keeper_cannot_receive() {
 
 		assert_ok!(liquidate(998, XBT, USDX, 1, 100, 0));
 
-		assert!(!crate::pallet::Vaults::<Test>::contains_key((XBT, USDX, 1)), "vault liquidated");
+		assert!(vault_status(XBT, USDX, 1).is_final_recovery());
 		assert_eq!(
 			stable_balance(USDX, 998),
 			USD,
 			"no JIT burn for a share the keeper cannot take"
 		);
 		assert_eq!(collateral_balance(XBT, 998), 0, "the keeper received nothing");
-		assert_eq!(held(XBT, custody) - custody_before, 1_000 * XBT_UNIT);
+		assert_eq!(held(XBT, custody), custody_before);
+		assert_eq!(held(XBT, 1), 1_000 * XBT_UNIT);
 	});
 }
 
@@ -328,9 +328,9 @@ fn reward_above_ed_carries_a_sub_ed_jit_share() {
 		assert!(jit_share > 0, "the JIT share was paid");
 		assert!(jit_share < XBT_ED, "the JIT share alone would not have opened the account");
 		assert_eq!(
-			held(XBT, custody) - custody_before + reward + jit_share,
+			held(XBT, custody) - custody_before + held(XBT, 1) + reward + jit_share,
 			1_000 * XBT_UNIT,
-			"seized collateral is conserved across custody and the keeper"
+			"the vault retains all collateral left after JIT and reward"
 		);
 	});
 }

@@ -3,13 +3,27 @@
 use super::{Commit, VaultOp};
 use crate::{
 	liquidation::final_recovery_keeper_reward,
+	math,
 	pallet::{BalanceOf, Config, Error, Event, Pallet},
 	recovery,
 	types::{DebtCollateral, Vault, VaultStatus},
 };
-use frame::{arithmetic::ArithmeticError, prelude::*, traits::DefensiveOption};
+use frame::{
+	arithmetic::{ArithmeticError, EnsureFixedPointNumber},
+	deps::sp_core::U256,
+	prelude::*,
+	traits::DefensiveOption,
+};
 use linked_list_interface::{Outcome, Position as ListPosition, SortedListInterface};
 use stablecoin_primitives::RedemptionStepSnapshot;
+
+/// The stake bearers a redistribution would land on.
+pub(crate) struct Recipients<Balance> {
+	/// Their debt, with pending redistribution and accrued interest.
+	debt: Balance,
+	/// The oracle value of their collateral, with pending redistribution.
+	value: Balance,
+}
 
 impl<T: Config> VaultOp<T> {
 	/// Checks whether the touched vault is eligible for ordinary liquidation.
@@ -22,6 +36,97 @@ impl<T: Config> VaultOp<T> {
 		);
 		ensure!(!self.is_only_stake_bearer(), Error::<T>::LastVaultCannotBeLiquidated);
 		Ok(())
+	}
+
+	/// The branch clock is current and the source has claimed its pending shares.
+	/// Remove advances and excluded positions at the same precision before rounding.
+	/// Individually touching the recipients can charge up to one extra unit per row
+	/// as prepaid interest. Those advances do not count towards exact accrued debt.
+	fn recipient_debt_numerator(&self) -> Result<U256, DispatchError> {
+		let state = &self.ctx.branch.state;
+		let debt = &state.debt;
+		let stored = debt.principal.ensure_add(debt.pending_redistribution_principal)?;
+		let stored = math::debt_numerator(stored.ensure_add(debt.attributed_interest)?);
+		let mut excluded = state
+			.zero_stake
+			.debt_numerator(debt.last_interest_time)
+			.ok_or(ArithmeticError::Overflow)?;
+		if !self.vault.redistribution_stake.is_zero() {
+			let source = math::debt_numerator(self.vault.debt.total())
+				.ensure_sub(U256::from(self.vault.interest_prepaid))?;
+			excluded.ensure_add_assign(source)?;
+		}
+		let recipients = debt.unattributed_interest.checked_add_sub(stored, excluded);
+		Ok(recipients.ok_or(ArithmeticError::Overflow)?.accrued())
+	}
+
+	/// Returns the recipients only when they cannot absorb the quoted residual.
+	/// A full offset skips capacity arithmetic altogether.
+	pub(crate) fn refused_redistribution(
+		&self,
+		transfer: DebtCollateral<BalanceOf<T>>,
+	) -> Result<Option<Recipients<BalanceOf<T>>>, DispatchError> {
+		if transfer.debt.is_zero() {
+			return Ok(None);
+		}
+		let state = &self.ctx.branch.state;
+		let recipients = self.recipient_debt_numerator()?;
+		let collateral = state.stakes.collateral_basis.ensure_sub(self.vault.collateral)?;
+		// Price each leg separately so their fractional remainders cannot combine.
+		let price = self.ctx.price()?;
+		let value = price.ensure_mul_int(collateral)?;
+		let delivered = price.ensure_mul_int(transfer.collateral)?;
+		// Keep both sides in interest numerator units. An overflowing requirement
+		// exceeds any representable collateral value.
+		let available = math::debt_numerator(value.ensure_add(delivered)?);
+		let total = recipients.ensure_add(math::debt_numerator(transfer.debt))?;
+		let mcr = self.ctx.branch.config.minimum_collateralization_ratio;
+		let required = math::scale_wide(total, U256::from(mcr.into_inner()), math::Direction::Up);
+		if required.is_some_and(|minimum| available >= minimum) {
+			return Ok(None);
+		}
+		let debt = math::interest_units_ceil(recipients).ok_or(ArithmeticError::Overflow)?;
+		Ok(Some(Recipients { debt, value }))
+	}
+
+	/// Commits a liquidation whose residual stays on the vault.
+	///
+	/// `retained` is everything the offsets left, quoted surplus included. A vault still below
+	/// MCR joins the recovery queue whatever the reward cooldown, and only a paid `keeper_reward`
+	/// resets it. A busy redemption slot must never block the liquidation or displace its
+	/// occupant.
+	pub(crate) fn finish_refusal(
+		mut self,
+		retained: DebtCollateral<BalanceOf<T>>,
+		recipients: &Recipients<BalanceOf<T>>,
+		keeper_reward: BalanceOf<T>,
+	) -> DispatchResult {
+		debug_assert!(!retained.debt.is_zero());
+		self.cancel_debt(self.vault.debt.total().ensure_sub(retained.debt)?)?;
+		self.remove_collateral(self.vault.collateral.ensure_sub(retained.collateral)?)?;
+		debug_assert_eq!(self.vault.position(), retained);
+		let ratio = self.ctx.collateralization_ratio(&retained)?;
+		if ratio < self.ctx.branch.config.minimum_collateralization_ratio {
+			self.join_recovery_queue()?;
+			debug_assert!(self.vault.redistribution_stake.is_zero());
+			if !keeper_reward.is_zero() {
+				self.ctx.branch.state.last_final_recovery_entry = Some(self.ctx.now);
+			}
+		} else if self.status.is_active() &&
+			self.ctx.branch.state.dormant_redemption_target.is_none()
+		{
+			self.reconcile_after_debt_reduction()?;
+		}
+		Pallet::<T>::deposit_event(Event::RedistributionRefused {
+			collateral_id: self.collateral_id().clone(),
+			stable_id: self.stable_id().clone(),
+			owner: self.owner.clone(),
+			retained,
+			recipient_debt: recipients.debt,
+			recipient_value: recipients.value,
+			status: self.status,
+		});
+		self.persist(false)
 	}
 
 	/// Returns the current values needed for one redemption step.

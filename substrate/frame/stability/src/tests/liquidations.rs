@@ -40,8 +40,13 @@ fn sub_minimum_first_gain_settles_into_seeded_pool_account() {
 		// The seeded account accepts it, so the normal active-first waterfall remains intact.
 		assert_ok!(liquidate(4, HIGH_MIN, 1));
 
-		// The expected split includes terminal interest and both 5% penalties.
-		assert!(pallet_vaults::pallet::Vaults::<Test>::get((HIGH_MIN, STABLE, 1)).is_none());
+		// Both vaults are below MCR. The pool keeps its gain even though the remaining
+		// debt, including terminal interest, stays on the source in recovery.
+		assert_eq!(vault_debt(HIGH_MIN, STABLE, 1), 401);
+		assert!(matches!(
+			Vaults::vault_after_touch(HIGH_MIN, STABLE, 1),
+			Ok((_, pallet_vaults::VaultStatus::FinalRecovery))
+		));
 		let state = pool_state(HIGH_MIN, STABLE);
 		assert_eq!(state.total_active_deposits, 0);
 		assert_eq!(state.total_collateral_gains_unclaimed, 571);

@@ -63,12 +63,12 @@ fn redistribution_is_touch_order_independent() {
 #[test]
 fn recipient_rate_change_after_liquidation_reprices_the_absorbed_share() {
 	keeperless_branch().build_and_execute(|| {
-		assert_ok!(open(1, DOT, STABLE, 1_000, 500, percent(5))); // A - reprices
-		assert_ok!(open(2, DOT, STABLE, 1_000, 500, percent(50))); // B - holds its share
+		assert_ok!(open(1, DOT, STABLE, 2_000, 500, percent(5))); // A - reprices
+		assert_ok!(open(2, DOT, STABLE, 2_000, 500, percent(50))); // B - holds its share
 		assert_ok!(open(3, DOT, STABLE, 1_000, 500, percent(10))); // C - liquidated
 		let vault_a_pre = vault(DOT, STABLE, 1);
 
-		set_price(DOT, FixedU128::from_rational(5u128, 100u128));
+		set_price(DOT, FixedU128::from_rational(5u128, 10u128));
 		let held_3 = held(DOT, 3);
 		assert_ok!(liquidate(99, DOT, STABLE, 3, 0, 0));
 		let redistribution = liquidation_outcome().redistribution;
@@ -85,7 +85,7 @@ fn recipient_rate_change_after_liquidation_reprices_the_absorbed_share() {
 		let vault_a = vault(DOT, STABLE, 1);
 		assert_eq!(vault_a.annual_rate, percent(30));
 		assert_eq!(vault_a.debt.principal, 500 + 251);
-		assert_eq!(vault_a.collateral, 1_000 + 500);
+		assert_eq!(vault_a.collateral, 2_000 + 500);
 		// Interest before the change uses the old rate for both principal sources.
 		assert_eq!(vault_a.debt.interest, vault_a_pre.debt.interest + 38);
 
@@ -98,7 +98,7 @@ fn recipient_rate_change_after_liquidation_reprices_the_absorbed_share() {
 		let actual: Balance = whole_units(state.stakes.accrual_rate);
 		assert_eq!(
 			actual,
-			percent(30).saturating_mul_int(1_000) + percent(50).saturating_mul_int(1_000)
+			percent(30).saturating_mul_int(2_000) + percent(50).saturating_mul_int(2_000)
 		);
 
 		// Interest after the change uses the new rate for all principal.
@@ -117,11 +117,11 @@ fn recipient_rate_change_after_liquidation_reprices_the_absorbed_share() {
 #[test]
 fn borrow_after_redistribution_folds_the_share_and_charges_the_quoted_fee() {
 	keeperless_branch().build_and_execute(|| {
-		assert_ok!(open(1, DOT, STABLE, 1_000, 500, percent(5))); // A — recipient + borrower
-		assert_ok!(open(2, DOT, STABLE, 1_000, 500, percent(50))); // B — recipient
+		assert_ok!(open(1, DOT, STABLE, 2_000, 500, percent(5))); // A — recipient + borrower
+		assert_ok!(open(2, DOT, STABLE, 2_000, 500, percent(50))); // B — recipient
 		assert_ok!(open(3, DOT, STABLE, 1_000, 500, percent(10))); // C — liquidated
 
-		set_price(DOT, FixedU128::from_rational(5u128, 100u128));
+		set_price(DOT, FixedU128::from_rational(5u128, 10u128));
 		let coll_3 = held(DOT, 3);
 		assert_ok!(liquidate(99, DOT, STABLE, 3, 0, 0));
 		// C owes 500 plus an upfront fee of 3, priced at the 21.67% average of the three opens.
@@ -201,17 +201,19 @@ fn dust_ratio_stake_floors_to_one_unit_and_stays_liquidatable() {
 	keeperless_branch().build_and_execute(|| {
 		// The fixture makes the corrected stake floor to zero before the minimum applies.
 		assert_ok!(open(1, DOT, STABLE, 1_000, 500, percent(5)));
-		assert_ok!(open(2, DOT, STABLE, 2_000_000, 500, percent(5)));
-		set_price(DOT, FixedU128::from_rational(1u128, 10_000u128));
+		mint_stable(STABLE, 1, 1);
+		assert_ok!(repay(1, DOT, STABLE, 1, None));
+		assert_ok!(open(2, DOT, STABLE, 20_000, 500, percent(5)));
+		set_price(DOT, FixedU128::from_rational(263u128, 10_000u128));
 		let coll_2 = held(DOT, 2);
 		assert_ok!(liquidate(99, DOT, STABLE, 2, 0, 0));
 		assert_eq!(liquidation_outcome().redistribution.collateral, coll_2);
 
-		set_price(DOT, DEFAULT_PRICE);
-		assert_ok!(open(3, DOT, STABLE, 1_000, 500, percent(5)));
+		set_price(DOT, FixedU128::from_u32(100));
+		assert_ok!(open(3, DOT, STABLE, 10, 500, percent(5)));
 
-		// The liquidation snapshot is total stake 1_000 over collateral 2_001_000, so the new
-		// vault's stake floor(1_000 × 1_000 / 2_001_000) = 0 is lifted to the one-unit minimum.
+		// The liquidation snapshot is total stake 1_000 over collateral 21_000, so the new
+		// vault's stake floor(10 × 1_000 / 21_000) = 0 is lifted to the one-unit minimum.
 		assert_eq!(vault(DOT, STABLE, 3).redistribution_stake, 1);
 		assert_ok!(poke(9, DOT, STABLE, 3));
 
@@ -225,11 +227,11 @@ fn dust_ratio_stake_floors_to_one_unit_and_stays_liquidatable() {
 #[test]
 fn vault_cr_projects_lazy_redistribution_before_materialization() {
 	keeperless_branch().build_and_execute(|| {
-		assert_ok!(open(1, DOT, STABLE, 1_000, 500, percent(5)));
-		assert_ok!(open(2, DOT, STABLE, 1_000, 500, percent(5)));
+		assert_ok!(open(1, DOT, STABLE, 2_000, 500, percent(5)));
+		assert_ok!(open(2, DOT, STABLE, 2_000, 500, percent(5)));
 		assert_ok!(open(3, DOT, STABLE, 1_000, 500, percent(5)));
 
-		set_price(DOT, FixedU128::from_rational(5u128, 100u128));
+		set_price(DOT, FixedU128::from_rational(5u128, 10u128));
 		let coll_3 = held(DOT, 3);
 		assert_ok!(liquidate(99, DOT, STABLE, 3, 0, 0));
 		assert_eq!(liquidation_outcome().redistribution.collateral, coll_3);
@@ -238,12 +240,9 @@ fn vault_cr_projects_lazy_redistribution_before_materialization() {
 
 		let view_pre = crate::Pallet::<Test>::vault_cr(DOT, STABLE, 1).expect("cr");
 		// Vault 3 owed 500 plus a fee of 1. Vault 1 holds half the stake, so its share is
-		// floor(501 / 2) = 250 of debt and 500 of collateral: 1_500 of collateral worth 15_000
-		// against 500 + 250 + 1 of debt, and 15_000 / 751 = 19.973368…, rounded down.
-		assert_eq!(
-			view_pre,
-			CollateralRatio::Ratio(FixedU128::from_inner(19_973_368_841_544_607_190))
-		);
+		// floor(501 / 2) = 250 of debt and 500 of collateral: 2_500 of collateral worth 25_000
+		// against 500 + 250 + 1 of debt, and 25_000 / 751, rounded down.
+		assert_eq!(view_pre, CollateralRatio::Ratio(FixedU128::from_rational(25_000, 751)));
 
 		assert_ok!(poke(99, DOT, STABLE, 1));
 
@@ -262,7 +261,7 @@ fn vault_cr_projects_lazy_redistribution_before_materialization() {
 fn redistributed_principal_accrues_interest_from_liquidation_moment() {
 	keeperless_branch().build_and_execute(|| {
 		assert_ok!(open(1, DOT, STABLE, 1_000, 500, percent(5)));
-		assert_ok!(open(2, DOT, STABLE, 2_000, 800, percent(50)));
+		assert_ok!(open(2, DOT, STABLE, 4_000, 800, percent(50)));
 
 		// Liquidation happens a year after registration; the absorbed debt must not accrue
 		// interest for that earlier year.
