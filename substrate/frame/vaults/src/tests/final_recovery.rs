@@ -1,11 +1,13 @@
 //! FinalRecovery queue behavior backed by `pallet-linked-list`.
 
 use crate::{
+	math::INTEREST_DENOMINATOR as UNIT,
 	mock::*,
 	tests::{
 		assert_event, keeperless_branch, liquidation_outcome, percent, vault_events, vault_status,
 		ONE_YEAR_MS,
 	},
+	UnattributedInterest::{Accrued, Advanced},
 };
 use frame::prelude::Pays;
 use pallet_linked_list::SortedListInterface;
@@ -682,6 +684,372 @@ fn try_state_rejects_zero_stake_totals_that_drift_from_their_rows() {
 				crate::try_state::do_try_state::<Test>(),
 				Err("zero-stake totals != Σ zero-stake rows".into())
 			);
+		});
+	});
+}
+
+#[test]
+fn refusal_keeps_collateral_on_a_frozen_asset_account() {
+	ExtBuilder::default().branch(TOKEN_X, STABLE).build_and_execute(|| {
+		set_price(TOKEN_X, DEFAULT_PRICE);
+		for owner in [1, 2] {
+			assert_ok!(open(owner, TOKEN_X, STABLE, 1_000, 500, percent(5)));
+		}
+		assert_ok!(Assets::freeze(RuntimeOrigin::signed(1), TOKEN_X_ID, 2));
+		set_price(TOKEN_X, low_recovery_price());
+		assert_ok!(liquidate(KEEPER, TOKEN_X, STABLE, 2, 0, 0));
+		assert!(vault_status(TOKEN_X, STABLE, 2).is_final_recovery());
+		assert_eq!(held(TOKEN_X, 2), 1_000 - ENTRY_REWARD);
+	});
+}
+
+/// A branch at a 150% MCR with a 10% redistribution penalty, no upfront fee and no keeper
+/// compensation cap value, so the capacity boundary lands on round numbers.
+fn capacity_branch() -> ExtBuilder {
+	let mut config = default_branch_config();
+	config.upfront_fee_period = 0;
+	config.minimum_collateralization_ratio = percent(150);
+	config.initial_collateralization_ratio = percent(160);
+	config.safety_collateralization_ratio = percent(170);
+	config.liquidation.redistribution_penalty = Permill::from_percent(10);
+	config.liquidation.keeper_compensation_cap_value = 0;
+	ExtBuilder::default().branch_with(DOT, STABLE, config)
+}
+
+/// Opens vault 1 on `source` and vault 2 on `peer` collateral, each owing 1_000, at par.
+///
+/// The fixture needs an active pool capacity of 500. With the keeper's 200 of JIT and 100 of
+/// pending capacity, the offsets cancel 800 at a 5% penalty and seize 840. That leaves 200 of
+/// debt and 220 of collateral to redistribute.
+fn open_pair_with_offsets(source: Balance, peer: Balance) {
+	assert_ok!(open(1, DOT, STABLE, source, 1_000, percent(5)));
+	assert_ok!(open(2, DOT, STABLE, peer, 1_000, percent(5)));
+	mint_stable(STABLE, KEEPER, 300);
+	PendingSpCapacity::set(&100);
+	set_price(DOT, percent(100));
+}
+
+/// The peer collateral that lands the recipients of [`open_pair_with_offsets`] exactly on MCR:
+/// with the 220 delivered it must cover the peer's 1_000 and the 200 transferred.
+fn peer_at_mcr() -> Balance {
+	market_config(DOT, STABLE)
+		.minimum_collateralization_ratio
+		.saturating_mul_int(1_000 + 200) -
+		220
+}
+
+#[test]
+fn redistribution_is_admitted_when_recipients_land_exactly_on_mcr() {
+	capacity_branch().active_sp_capacity(500).build_and_execute(|| {
+		// given
+		open_pair_with_offsets(1_200, peer_at_mcr());
+
+		// when
+		assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 200, 0));
+
+		// then
+		let outcome = liquidation_outcome();
+		assert!(!vault_exists(DOT, STABLE, 1));
+		assert_eq!(outcome.redistribution, crate::DebtCollateral { debt: 200, collateral: 220 });
+		assert_eq!(outcome.owner_surplus, 140);
+	});
+}
+
+// One unit under the boundary refuses the whole transfer. The offsets settle as usual, and the
+// vault keeps the 200 of debt with everything they did not seize, quoted surplus included: safe
+// again on 360 of collateral, still unsafe on 280.
+#[test]
+fn refused_redistribution_leaves_the_residual_and_surplus_on_the_vault() {
+	let entered = crate::Event::VaultStatusChanged {
+		collateral_id: DOT,
+		stable_id: STABLE,
+		owner: 1,
+		old_status: crate::VaultStatus::Active,
+		new_status: crate::VaultStatus::FinalRecovery,
+	};
+	for (source, status, transition) in [
+		(1_200, crate::VaultStatus::Active, None),
+		(1_120, crate::VaultStatus::FinalRecovery, Some(entered)),
+	] {
+		capacity_branch().active_sp_capacity(500).build_and_execute(|| {
+			// given
+			let under_mcr = peer_at_mcr() - 1;
+			open_pair_with_offsets(source, under_mcr);
+			let owner_free = collateral_balance(DOT, 1);
+			System::reset_events();
+
+			// when
+			assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 200, 0));
+
+			// then
+			let outcome = liquidation_outcome();
+			assert_eq!(outcome.active_pool.debt, 500);
+			assert_eq!(outcome.keeper_jit.debt, 200);
+			assert_eq!(outcome.pending_pool.debt, 100);
+			assert_eq!(stable_balance(STABLE, KEEPER), 100);
+			assert!(outcome.redistribution.is_zero());
+			assert_eq!(outcome.owner_surplus, 0);
+			assert_eq!(collateral_balance(DOT, 1), owner_free);
+			assert_eq!(held(DOT, 1), source - 840);
+			// No keeper compensation was paid, so neither outcome starts the reward cooldown.
+			assert_eq!(market_state(DOT, STABLE).last_final_recovery_entry, None);
+			assert_eq!(vault_status(DOT, STABLE, 1), status);
+			let refused = crate::Event::RedistributionRefused {
+				collateral_id: DOT,
+				stable_id: STABLE,
+				owner: 1,
+				retained: crate::DebtCollateral { debt: 200, collateral: source - 840 },
+				recipient_debt: 1_000,
+				recipient_value: under_mcr,
+				status,
+			};
+			let liquidated = crate::Event::VaultLiquidated {
+				collateral_id: DOT,
+				stable_id: STABLE,
+				owner: 1,
+				keeper: KEEPER,
+				outcome,
+			};
+			assert_eq!(
+				vault_events(),
+				transition.into_iter().chain([refused, liquidated]).collect::<Vec<_>>()
+			);
+		});
+	}
+}
+
+// The capacity test is an aggregate, so it can pass while one recipient ends below MCR. That
+// recipient meets the same test at its own liquidation, priced from state in the same block
+// with its lazy share included.
+#[test]
+fn recipient_left_unsafe_by_an_admitted_transfer_is_refused_in_the_same_block() {
+	capacity_branch().build_and_execute(|| {
+		// given
+		for (owner, collateral) in [(1, 1_000), (2, 1_504), (3, 2_100)] {
+			assert_ok!(open(owner, DOT, STABLE, collateral, 1_000, percent(5)));
+		}
+		set_price(DOT, percent(100));
+
+		// when: the recipients' aggregate 4_604 / 3_000 passes.
+		assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 0, 0));
+
+		// then
+		assert!(!vault_exists(DOT, STABLE, 1));
+		assert_eq!(liquidation_outcome().redistribution.debt, 1_000);
+
+		// when: vault 2 fell from 150.4% to 1_921 / 1_417, and its transfer would leave vault 3
+		// below MCR.
+		assert_ok!(liquidate(KEEPER, DOT, STABLE, 2, 0, 0));
+
+		// then
+		assert_eq!(held(DOT, 2), 1_921);
+		assert_event(crate::Event::RedistributionRefused {
+			collateral_id: DOT,
+			stable_id: STABLE,
+			owner: 2,
+			retained: crate::DebtCollateral { debt: 1_417, collateral: 1_921 },
+			recipient_debt: 1_583,
+			recipient_value: 2_683,
+			status: crate::VaultStatus::FinalRecovery,
+		});
+	});
+}
+
+/// Vault 1 offsets 900 of its 1_000 and is refused the rest, which leaves it safe on 100 of
+/// dust debt. When `occupied`, vault 3 already holds the dormant redemption slot.
+///
+/// The fixture needs an active pool capacity of 900.
+fn refuse_into_dust(occupied: bool) {
+	if occupied {
+		assert_ok!(open(3, DOT, STABLE, 200, 500, percent(1)));
+		assert_ok!(redeem(DOT, STABLE, 4, 400));
+	}
+	assert_ok!(open(1, DOT, STABLE, 1_100, 1_000, percent(5)));
+	assert_ok!(open(2, DOT, STABLE, 500, 1_000, percent(5)));
+	set_price(DOT, percent(100));
+	assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 0, 0));
+	assert_eq!(vault(DOT, STABLE, 1).debt.total(), 100);
+}
+
+#[test]
+fn refused_dust_parks_in_the_vacant_redemption_slot() {
+	capacity_branch().active_sp_capacity(900).build_and_execute(|| {
+		refuse_into_dust(false);
+
+		assert!(vault_status(DOT, STABLE, 1).is_dormant());
+		assert_eq!(market_state(DOT, STABLE).dormant_redemption_target, Some(1));
+	});
+}
+
+// A busy slot must neither fail the liquidation nor lose its occupant.
+#[test]
+fn refused_dust_stays_active_beside_an_occupied_redemption_slot() {
+	capacity_branch().active_sp_capacity(900).build_and_execute(|| {
+		refuse_into_dust(true);
+
+		assert!(vault_status(DOT, STABLE, 1).is_active());
+		assert_eq!(market_state(DOT, STABLE).dormant_redemption_target, Some(3));
+	});
+}
+
+// A redemption can take all of a vault's collateral and leave it Active with debt and no
+// stake. It absorbs nothing, so its debt is no more recipient debt than a queued vault's.
+#[test]
+fn collateral_free_debt_outside_the_queue_is_not_recipient_debt() {
+	capacity_branch().build_and_execute(|| {
+		// given
+		for (owner, collateral) in [(1, 1_000), (2, 2_000), (3, 500)] {
+			assert_ok!(open(owner, DOT, STABLE, collateral, 1_000, percent(5)));
+		}
+		assert_ok!(redeem_step(DOT, STABLE, 3, 7, 100, 500));
+		assert!(vault_status(DOT, STABLE, 3).is_active());
+		set_price(DOT, percent(100));
+
+		// when: without vault 3's 900 the only recipient lands exactly on MCR.
+		assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 0, 0));
+
+		// then
+		assert!(!vault_exists(DOT, STABLE, 1));
+
+		// when
+		assert_ok!(liquidate(KEEPER, DOT, STABLE, 3, 0, 0));
+
+		// then
+		assert_event(crate::Event::RedistributionRefused {
+			collateral_id: DOT,
+			stable_id: STABLE,
+			owner: 3,
+			retained: crate::DebtCollateral { debt: 900, collateral: 0 },
+			recipient_debt: 2_000,
+			recipient_value: 3_000,
+			status: crate::VaultStatus::FinalRecovery,
+		});
+	});
+}
+
+// The delivered collateral is priced net of the keeper's compensation, and separately from the
+// recipients' own: after the 21 paid out, the transfer is worth floor(1_029 / 2) = 514. Pricing
+// the two half units together would admit the smaller peer as well.
+#[test]
+fn capacity_prices_the_delivered_collateral_net_of_compensation() {
+	for (peer, delivered) in [(1_171, 0), (1_172, 1_029)] {
+		let config = crate::BranchConfig { upfront_fee_period: 0, ..default_branch_config() };
+		ExtBuilder::default().branch_with(DOT, STABLE, config).build_and_execute(|| {
+			// given
+			assert_ok!(open(1, DOT, STABLE, 1_050, 500, percent(5)));
+			assert_ok!(open(2, DOT, STABLE, peer, 500, percent(5)));
+			set_price(DOT, percent(50));
+
+			// when
+			assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 0, 0));
+
+			// then
+			assert_eq!(collateral_balance(DOT, KEEPER), 21);
+			assert_eq!(liquidation_outcome().redistribution.collateral, delivered);
+			assert_eq!(held(DOT, 1), 1_029 - delivered);
+		});
+	}
+}
+
+#[test]
+fn closed_vault_rounding_must_not_fund_redistribution() {
+	capacity_branch().build_and_execute(|| {
+		for (owner, collateral) in [(1, 1_000), (2, 2_149), (3, 1_000), (4, 1_000), (5, 1_000)] {
+			mint_collateral(DOT, owner, 5_000);
+			assert_ok!(open(owner, DOT, STABLE, collateral, 1_000, percent(5)));
+		}
+		advance_time(1);
+		for owner in 3..=5 {
+			mint_stable(STABLE, owner, 100);
+			assert_ok!(repay(owner, DOT, STABLE, owner, None));
+			assert_ok!(close_vault(owner, DOT, STABLE, None));
+		}
+		assert!(matches!(market_state(DOT, STABLE).debt.unattributed_interest, Accrued(_)));
+
+		// Both survivors owe exactly 1_050 after a year. Neither carries prepaid interest.
+		advance_time(ONE_YEAR_MS - 1);
+		set_price(DOT, percent(100));
+		for owner in [1, 2] {
+			let (row, _) = Vaults::vault_after_touch(DOT, STABLE, owner).expect("open vault");
+			assert_eq!(row.debt.total(), 1_050);
+			assert_eq!(row.interest_prepaid, 0);
+		}
+
+		let state = market_state(DOT, STABLE);
+		assert_eq!(Vaults::accrued_branch_debt(&state, Timestamp::get()), 2_100);
+		// 3_149 collateral falls one unit short of 150% of 2_100.
+		assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 0, 0));
+		assert!(liquidation_outcome().redistribution.is_zero());
+		assert_event(crate::Event::RedistributionRefused {
+			collateral_id: DOT,
+			stable_id: STABLE,
+			owner: 1,
+			retained: crate::DebtCollateral { debt: 1_050, collateral: 1_000 },
+			recipient_debt: 1_050,
+			recipient_value: 2_149,
+			status: crate::VaultStatus::FinalRecovery,
+		});
+	});
+}
+
+#[test]
+fn recipient_poke_does_not_change_fractional_mcr_boundary() {
+	for poked in [false, true] {
+		// The source transfers 1_001. A peer owing 1_000 plus a tiny fraction
+		// requires 3_002 at 150%. At half a unit of interest it requires 3_003.
+		for (elapsed, peer, admitted) in [
+			(1, 2_001, false),
+			(1, 2_002, true),
+			(ONE_YEAR_MS / 100, 2_002, false),
+			(ONE_YEAR_MS / 100, 2_003, true),
+		] {
+			capacity_branch().build_and_execute(|| {
+				assert_ok!(open(1, DOT, STABLE, 1_000, 1_000, percent(5)));
+				assert_ok!(open(2, DOT, STABLE, peer, 1_000, percent(5)));
+				advance_time(elapsed);
+				if poked {
+					assert_ok!(poke(KEEPER, DOT, STABLE, 2));
+				}
+				set_price(DOT, percent(100));
+				assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 0, 0));
+				assert_eq!(vault_exists(DOT, STABLE, 1), !admitted);
+				if admitted {
+					let debt = market_state(DOT, STABLE).debt;
+					match debt.unattributed_interest {
+						Accrued(_) => assert!(!poked),
+						Advanced(ahead) => assert!(poked && ahead <= UNIT.into()),
+					}
+					assert_eq!(debt.pending_redistribution_principal, 1_001);
+				}
+			});
+		}
+	}
+}
+
+#[test]
+fn queued_advances_cannot_lower_recipient_debt() {
+	capacity_branch().build_and_execute(|| {
+		for (owner, collateral) in [(1, 1_000), (2, 2_149), (3, 1_000), (4, 1_000), (5, 1_000)] {
+			mint_collateral(DOT, owner, 5_000);
+			assert_ok!(open(owner, DOT, STABLE, collateral, 1_000, percent(5)));
+		}
+		advance_time(ONE_YEAR_MS + 1);
+		set_price(DOT, low_recovery_price());
+		for owner in 3..=5 {
+			assert_ok!(liquidate(KEEPER, DOT, STABLE, owner, 0, 0));
+			assert!(vault_status(DOT, STABLE, owner).is_final_recovery());
+		}
+		assert_eq!(market_state(DOT, STABLE).zero_stake.debt, 3 * 1_051);
+		set_price(DOT, percent(100));
+		assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 0, 0));
+		assert_event(crate::Event::RedistributionRefused {
+			collateral_id: DOT,
+			stable_id: STABLE,
+			owner: 1,
+			retained: crate::DebtCollateral { debt: 1_051, collateral: 1_000 },
+			recipient_debt: 1_051,
+			recipient_value: 2_149,
+			status: crate::VaultStatus::FinalRecovery,
 		});
 	});
 }
