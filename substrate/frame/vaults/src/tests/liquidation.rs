@@ -511,21 +511,25 @@ fn branch_below_par_still_liquidates() {
 
 		assert_ok!(liquidate(KEEPER, DOT, STABLE, 1, 0, 0));
 
-		// The 10%-penalty ask ceil(550/0.8) = 688 exceeds the vault's collateral:
-		// the whole 600 is seized, the keeper takes ceil(10/0.8) = 13, and the
-		// remaining 587 follows the 500 of redistributed debt.
-		assert_settled(&before, outcome([0, 0, 0, 500], [0, 0, 0, 587], 13, 0));
-
-		// The sole recipient must receive the complete redistributed debt and collateral.
-		assert_ok!(poke(KEEPER, DOT, STABLE, 2));
-
-		let vault = vault(DOT, STABLE, 2);
-		assert_eq!(vault.debt.total(), 501 + 500);
-		assert_eq!(vault.collateral, 600 + 587);
+		assert_eq!(ledger().keeper - before.keeper, 13);
+		assert_eq!(ledger().owner, before.owner);
+		assert_eq!(held(DOT, 1), 587);
+		assert_eq!(crate::tests::liquidation_outcome(), outcome([0; 4], [0; 4], 13, 0));
+		assert_event(Event::RedistributionRefused {
+			collateral_id: DOT,
+			stable_id: STABLE,
+			owner: 1,
+			retained: DebtCollateral { debt: 500, collateral: 587 },
+			recipient_debt: 501,
+			recipient_value: 480,
+			status: crate::VaultStatus::FinalRecovery,
+		});
+		// The keeper was paid, so this recovery entry starts the reward cooldown.
+		assert_eq!(market_state(DOT, STABLE).last_final_recovery_entry, Some(Timestamp::get()));
+		assert_eq!(vault(DOT, STABLE, 2).debt.total(), 501);
+		assert_eq!(vault(DOT, STABLE, 2).collateral, 600);
 		assert_eq!(held(DOT, Vaults::redistribution_account(&DOT, &STABLE)), 0);
 
-		// Vault 2 is now deeper under water, but as the last stake-bearer it
-		// takes the final-recovery path, not another liquidation.
 		assert_noop!(
 			liquidate(KEEPER, DOT, STABLE, 2, 0, 0),
 			Error::<Test>::LastVaultCannotBeLiquidated
@@ -568,17 +572,22 @@ fn preconditions_rejected_without_side_effects() {
 #[test]
 fn redistribution_beyond_the_per_stake_range_is_rejected() {
 	ExtBuilder::default().build_and_execute(|| {
-		const DEBT: Balance = 400_000_000_000_000_000_000;
-		const COLLATERAL: Balance = 600_000_000_000_000;
-		let config = BranchConfig { debt_ceiling: Balance::MAX, ..liquidation_branch_config() };
-		register_market_with(DOT, STABLE, FixedU128::from_u32(1_000_000), config);
+		const DEBT: Balance = 400_000_000_000_000_000_001;
+		const COLLATERAL: Balance = 440_000_000_000_000;
+		let mut config = BranchConfig {
+			debt_ceiling: Balance::MAX,
+			upfront_fee_period: 0,
+			..liquidation_branch_config()
+		};
+		config.liquidation.keeper_compensation_cap_value = 0;
+		register_market_with(DOT, STABLE, FixedU128::from_u32(2_000_000), config);
 		assert_ok!(Vaults::set_global_debt_ceiling(RuntimeOrigin::root(), STABLE, Balance::MAX));
 		mint_collateral(DOT, 1, COLLATERAL);
 		// One unit of collateral is the whole stake left once vault 1 is detached.
 		assert_ok!(open(2, DOT, STABLE, 1, 200, FixedU128::from_rational(1, 1_000)));
 		assert_ok!(open(1, DOT, STABLE, COLLATERAL, DEBT, FixedU128::from_rational(1, 1_000)));
-		// Vault 1 drops to a 105% ratio; vault 2 stays far above every threshold.
-		set_price(DOT, FixedU128::from_u32(700_000));
+		// Vault 1 is just below MCR. One more collateral unit admits the transfer.
+		set_price(DOT, FixedU128::from_u32(1_000_000));
 		assert!(DEBT > Balance::MAX / FixedU128::DIV, "the per-stake increment must overflow");
 
 		assert_noop!(

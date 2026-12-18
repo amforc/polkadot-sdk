@@ -19,8 +19,10 @@
 //! according to the runtime policy.
 //!
 //! Vaults are ordered by rate for redemptions. Lower-rate vaults are redeemed first. A final
-//! recovery queue is served before the rate list when a branch has only one eligible vault left.
-//! Moving a vault into recovery may pay a keeper reward; see [`Call::enter_final_recovery`].
+//! recovery queue is served before the rate list. An unsafe vault enters it in two ways: as the
+//! branch's last eligible vault through [`Call::enter_final_recovery`], which may pay a keeper
+//! reward, or through [`Call::liquidate`] when the other vaults could not absorb its residual and
+//! still meet the minimum collateralization ratio together.
 //!
 //! A branch may enter safety mode when its total collateral ratio is low. It may also be frozen by
 //! an administrator or when its oracle price is unavailable.
@@ -58,7 +60,7 @@ pub use types::{
 	BranchState, DebtBreakdown, DebtCollateral, FrozenReason, FrozenState, JitTerms,
 	LiquidationConfig, LiquidationOutcome, LiquidationTouch, RedistributionAccumulators,
 	RedistributionStakeTotals, StablecoinDebtState, UnattributedInterest, Vault, VaultListId,
-	VaultRecord, VaultStatus,
+	VaultRecord, VaultStatus, ZeroStakeDebt,
 };
 pub use weights::WeightInfo;
 
@@ -613,7 +615,7 @@ pub mod pallet {
 			/// Vault rate used for the redemption fee.
 			vault_annual_rate: FixedU128,
 		},
-		/// An unsafe vault was closed through the liquidation waterfall.
+		/// An unsafe vault was processed through the liquidation waterfall.
 		VaultLiquidated {
 			/// Collateral asset ID.
 			collateral_id: CollateralIdOf<T>,
@@ -692,6 +694,23 @@ pub mod pallet {
 			stable_id: StableIdOf<T>,
 			/// Why the settlement failed.
 			error: DispatchError,
+		},
+		/// The vault kept the residual. No owner surplus or redistribution was paid.
+		RedistributionRefused {
+			/// Collateral asset ID.
+			collateral_id: CollateralIdOf<T>,
+			/// Stable asset ID.
+			stable_id: StableIdOf<T>,
+			/// Vault owner.
+			owner: T::AccountId,
+			/// Remaining debt and collateral, including any quoted surplus.
+			retained: DebtCollateral<BalanceOf<T>>,
+			/// Other stake bearers' accrued debt rounded up for reporting.
+			recipient_debt: BalanceOf<T>,
+			/// Their collateral value in stable units at the liquidation price.
+			recipient_value: BalanceOf<T>,
+			/// Vault status after settlement.
+			status: VaultStatus,
 		},
 	}
 
@@ -1401,7 +1420,8 @@ pub mod pallet {
 		///
 		/// Active capital from [`Config::StabilityPool`] is used first, followed by the
 		/// keeper's optional direct contribution, that provider's pending capital, and
-		/// finally redistribution.
+		/// finally redistribution if the other stake bearers would collectively meet MCR.
+		/// Otherwise the vault keeps the residual and enters recovery if still unsafe.
 		///
 		/// The caller's collateral legs — compensation and the JIT share — are paid only when the
 		/// caller's account can receive them; keeping such an account is the keeper's own
@@ -1421,8 +1441,12 @@ pub mod pallet {
 		///   trade that would pay less is skipped and the liquidation proceeds without it.
 		#[pallet::call_index(19)]
 		// The benchmark depletes both pool legs. Depleting a leg across two scale changes writes
-		// one more pool-sums row per leg than the depletion it measures.
-		#[pallet::weight(T::WeightInfo::liquidate().saturating_add(T::DbWeight::get().writes(2)))]
+		// one more pool-sums row per leg than the depletion it measures. Until the weights are
+		// regenerated, a refusal's recovery FIFO append is budgeted on top: 3 reads and 3 writes,
+		// whatever the queue length.
+		#[pallet::weight(T::WeightInfo::liquidate()
+			.saturating_add(T::DbWeight::get().writes(2))
+			.saturating_add(T::DbWeight::get().reads_writes(3, 3)))]
 		pub fn liquidate(
 			origin: OriginFor<T>,
 			collateral_id: CollateralIdOf<T>,

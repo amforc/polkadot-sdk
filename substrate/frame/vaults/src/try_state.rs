@@ -9,7 +9,7 @@ use crate::{
 		BalanceOf, BranchOf, Branches, CollateralIdOf, Config, GlobalDebtCeilings, HoldReason,
 		Millis, Pallet, StableIdOf, StablecoinDebt, StablecoinMarkets, VaultListIdOf, Vaults,
 	},
-	types::{UnattributedInterest, Vault, VaultListId},
+	types::{UnattributedInterest, Vault, VaultListId, ZeroStakeDebt},
 	utility_impls::BranchContribution,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -193,6 +193,8 @@ struct Sums<Balance> {
 	stake_accrual_rate: U256,
 	claimable_accrual_rate: U256,
 	eligible_collateral: Balance,
+	zero_stake: ZeroStakeDebt<Balance>,
+	zero_stake_owed: U256,
 	projected_debt: U256,
 }
 
@@ -402,6 +404,7 @@ impl<T: Config> BranchAudit<T> {
 		Ok(())
 	}
 
+	// Rebuild the exclusion independently of VaultContribution, including collateral-free rows.
 	fn add_projected_debt(
 		&self,
 		sums: &mut Sums<BalanceOf<T>>,
@@ -423,11 +426,32 @@ impl<T: Config> BranchAudit<T> {
 			.projected_debt
 			.checked_add(projected)
 			.ok_or("projected debt sum overflow")?;
+		if !vault.redistribution_stake.is_zero() {
+			return Ok(());
+		}
+		let accrual_rate = math::accrual_rate(vault.debt.principal, vault.annual_rate);
+		let offset = accrual_rate
+			.checked_mul(U256::from(vault.last_interest_time))
+			.and_then(|clock| clock.checked_add(U256::from(vault.interest_prepaid)))
+			.ok_or("zero-stake accrual offset overflow")?;
+		let sum = "zero-stake sum overflow";
+		sums.zero_stake.debt = sums.zero_stake.debt.checked_add(&debt).ok_or(sum)?;
+		sums.zero_stake.accrual_rate =
+			sums.zero_stake.accrual_rate.checked_add(accrual_rate).ok_or(sum)?;
+		sums.zero_stake.accrual_offset =
+			sums.zero_stake.accrual_offset.checked_add(offset).ok_or(sum)?;
+		sums.zero_stake_owed = sums.zero_stake_owed.checked_add(projected).ok_or(sum)?;
 		Ok(())
 	}
 
 	fn check_projected_debt(&self, sums: &Sums<BalanceOf<T>>) -> Result<(), TryRuntimeError> {
 		let state = &self.branch.state;
+		ensure!(state.zero_stake == sums.zero_stake, "zero-stake totals != Σ zero-stake rows");
+		let excluded = state
+			.zero_stake
+			.debt_numerator(state.interest_time(self.now))
+			.ok_or("zero-stake accrued debt overflow")?;
+		ensure!(excluded == sums.zero_stake_owed, "zero-stake projection != Σ exact row debts");
 		let projected = Pallet::<T>::accrued_branch_debt(state, self.now);
 		ensure!(
 			math::debt_numerator(projected) >= sums.projected_debt,

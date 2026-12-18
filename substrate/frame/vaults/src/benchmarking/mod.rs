@@ -814,6 +814,43 @@ mod benchmarks {
 		Ok(())
 	}
 
+	/// Only setup varies with queue length. The measured dispatch reads the branch
+	/// aggregates and links one new head regardless of the number of older entries.
+	#[benchmark(extra)]
+	fn liquidate_refused(q: Linear<1, 1025>) -> Result<(), BenchmarkError> {
+		let asset = register_default_branch::<T>()?;
+		let rate = FixedU128::from_rational(5, 100);
+		for index in 0..q {
+			recovery_cycle::<T>(index, rate)?;
+		}
+		let first = T::VaultLists::tail(&recovery_list::<T>());
+		let victim: T::AccountId = account("victim", 0, 0);
+		for owner in [&victim, &account("peer", 0, 0)] {
+			open_funded_vault::<T>(
+				owner,
+				BenchmarkVault { collateral_units: RECOVERY_VAULT_COLL, ..default_vault::<T>() },
+			)?;
+		}
+		// Exercise the fractional interest calculation at every queue length.
+		advance_time::<T>(1);
+		set_unit_price::<T>(RECOVERY_TRIGGER_PRICE);
+		let keeper: T::AccountId = whitelisted_caller();
+
+		#[extrinsic_call]
+		liquidate(
+			RawOrigin::Signed(keeper),
+			asset,
+			stable::<T>(),
+			victim.clone(),
+			JitTerms { max_stable: Zero::zero(), min_collateral_out: Zero::zero() },
+		);
+
+		assert_eq!(status_of::<T>(&victim), VaultStatus::FinalRecovery);
+		assert_eq!(T::VaultLists::tail(&recovery_list::<T>()), first);
+		assert_eq!(T::VaultLists::head(&recovery_list::<T>()), Some(victim));
+		Ok(())
+	}
+
 	impl_benchmark_test_suite!(
 		Pallet,
 		crate::mock::ExtBuilder::default().build(),

@@ -137,26 +137,35 @@ impl<T: Config> Pallet<T> {
 		Ok(())
 	}
 
-	/// Leaves the redistribution leg in custody and seizes the rest for settlement.
-	/// Only the difference between the pending share and the leg moves into or out of custody.
+	/// Seizes the vault's collateral except `kept` and leaves custody holding exactly `leg`.
+	///
+	/// The pending share funds the outgoing legs before the owner's hold does, so only the
+	/// difference moves into or out of custody, hold to hold. The owner, whose account may be
+	/// unable to receive, is paid only the part of the share that `kept` leaves over.
 	fn reconcile_redistribution_custody(
 		op: &VaultOp<T>,
 		pending: BalanceOf<T>,
 		leg: BalanceOf<T>,
+		kept: BalanceOf<T>,
 	) -> Result<CollateralCreditOf<T>, DispatchError> {
 		let held = op
 			.vault()
 			.collateral
 			.checked_sub(&pending)
 			.defensive_ok_or(DispatchError::Corruption)?;
+		let claimed = kept.saturating_sub(held);
+		op.claim_pending_collateral(claimed)?;
+		let pending = pending.saturating_sub(claimed);
+		let seizable = held.saturating_sub(kept);
 		let collateral_id = op.collateral_id();
 		let custody = Self::redistribution_account(collateral_id, op.stable_id());
 		let reason = HoldReason::VaultCollateral.into();
 		match leg.cmp(&pending) {
-			Ordering::Equal => Self::seize_held_collateral(op, held),
+			Ordering::Equal => Self::seize_held_collateral(op, seizable),
 			Ordering::Greater => {
 				let top_up = leg.saturating_sub(pending);
-				let rest = held.checked_sub(&top_up).ok_or(Error::<T>::InvalidLiquidationPlan)?;
+				let rest =
+					seizable.checked_sub(&top_up).ok_or(Error::<T>::InvalidLiquidationPlan)?;
 				// A seizure has the power of a slash, so the owner's freezes cannot stop it.
 				T::CollateralAssets::transfer_on_hold(
 					collateral_id.clone(),
@@ -179,7 +188,7 @@ impl<T: Config> Pallet<T> {
 					return Err(DispatchError::Corruption);
 				}
 				// Both credits are the branch's collateral, so the merge cannot fail.
-				Self::seize_held_collateral(op, held)?
+				Self::seize_held_collateral(op, seizable)?
 					.merge(released)
 					.map_err(|_| DispatchError::Corruption.into())
 			},
@@ -215,15 +224,28 @@ impl<T: Config> Pallet<T> {
 	) -> Result<LiquidationOutcome<BalanceOf<T>>, DispatchError> {
 		let LiquidationQuote { plan, jit_preservation } = quote;
 		let leg = |debt, collateral| DebtCollateral { debt, collateral };
-		let redistribution = leg(plan.debt.redistribution, plan.collateral.redistribution);
+		let transfer = leg(plan.debt.redistribution, plan.collateral.redistribution);
+		// The route is decided from branch state at this liquidation's price, before any custody
+		// moves. A refused transfer delivers nothing.
+		let refusal = op.refused_redistribution(transfer)?;
+		let pending = touch.redistribution.collateral;
 		let seized_out = plan
 			.seized
-			.checked_sub(&redistribution.collateral)
+			.checked_sub(&transfer.collateral)
 			.ok_or(Error::<T>::InvalidLiquidationPlan)?;
+		// A frozen owner cannot re-hold funds, so what a refused vault retains never leaves its
+		// hold.
+		let (redistribution, owner_surplus, retained) = if refusal.is_some() {
+			let retained = op.vault().collateral.ensure_sub(seized_out)?;
+			(leg(Zero::zero(), Zero::zero()), Zero::zero(), retained)
+		} else {
+			(transfer, plan.owner_surplus, Zero::zero())
+		};
 		let collateral = Self::reconcile_redistribution_custody(
 			&op,
-			touch.redistribution.collateral,
+			pending,
 			redistribution.collateral,
+			retained,
 		)?;
 		let (seized, remainder) = collateral.split(seized_out);
 		let (keeper_collateral, pool_collateral) = seized.split(plan.keeper_total()?);
@@ -248,12 +270,16 @@ impl<T: Config> Pallet<T> {
 			pending_pool: leg(plan.debt.pending_pool, plan.collateral.pending_pool),
 			redistribution,
 			keeper_reward: plan.keeper_reward,
-			owner_surplus: plan.owner_surplus,
+			owner_surplus,
 			touch,
 		};
 		ensure!(remainder.peek() == outcome.owner_surplus, DispatchError::Corruption);
 		Self::resolve_collateral(op.owner(), remainder)?;
-		op.finish_liquidation(redistribution)?;
+		if let Some(recipients) = refusal {
+			op.finish_refusal(leg(transfer.debt, retained), &recipients, plan.keeper_reward)?;
+		} else {
+			op.finish_liquidation(redistribution)?;
+		}
 		Ok(outcome)
 	}
 
